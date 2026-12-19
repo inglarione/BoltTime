@@ -1,0 +1,4 @@
+<resources>
+    <string name="app_name">Bolt Time</string>
+    <string name="a11y_description">Читает адреса заказа на экране Bolt Driver и показывает общее время заказа. Ничего не нажимает.</string>
+</resources>
