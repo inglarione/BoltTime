@@ -399,25 +399,18 @@ class OrderAccessibilityService : AccessibilityService() {
                 // не совпадает с километрами приложения), его время не используем.
                 val tomKm = trip.meters / 1000.0
                 val appTrip = o.tripKm
-                val trusted = appTrip == null || (appTrip > 0.2 && tomKm / appTrip >= 0.75 && tomKm / appTrip <= 1.35)
+                val trusted = appTrip == null || (appTrip > 0.2 && tomKm / appTrip >= 0.85 && tomKm / appTrip <= 1.2)
                 val tripKm = appTrip ?: tomKm
                 val pickKm = o.pickupKm ?: 2.5
                 val f = trafficFactor(LocalDateTime.now())
-                val legs: Legs
-                if (trusted && tomKm > 0.1) {
-                    val k = tripKm / tomKm
-                    val ratio = if (trip.freeSec > 0) Math.max(1.0, trip.liveSec.toDouble() / trip.freeSec.toDouble()) else 1.0
-                    val tripMin = trip.liveSec / 60.0 * k
-                    val tripDelay = (trip.liveSec - trip.freeSec) / 60.0 * k
-                    val pickFree = Calc.quickMin(pickKm, 1.0)
-                    val pickMin = pickFree * ratio
-                    legs = Legs(pickMin, tripMin, pickKm, tripKm, Math.max(0.0, tripDelay + (pickMin - pickFree)), true)
-                } else {
-                    val tripMin = Calc.quickMin(tripKm, f)
-                    val pickMin = Calc.quickMin(pickKm, f)
-                    val delay = tripMin + pickMin - Calc.quickMin(tripKm, 1.0) - Calc.quickMin(pickKm, 1.0)
-                    legs = Legs(pickMin, tripMin, pickKm, tripKm, Math.max(0.0, delay), false)
-                }
+                // Одна и та же модель времени для списка и для карточки: время считается от километров
+                // приложения, а TomTom лишь уточняет, насколько пробки на этом маршруте хуже, чем в среднем.
+                val ratio = if (trusted && trip.freeSec > 0) trip.liveSec.toDouble() / trip.freeSec.toDouble() else 1.0
+                val factor = Math.max(1.0, if (trusted) Math.max(f, ratio) else f)
+                val tripMin = Calc.quickMin(tripKm, factor)
+                val pickMin = Calc.quickMin(pickKm, factor)
+                val delay = tripMin + pickMin - Calc.quickMin(tripKm, 1.0) - Calc.quickMin(pickKm, 1.0)
+                val legs = Legs(pickMin, tripMin, pickKm, tripKm, Math.max(0.0, delay), trusted)
                 var bank = if (trusted) Geo.bank(b.lat, b.lng) else Bank.UNKNOWN
                 if (bank == Bank.UNKNOWN) bank = if (textLeft(o)) Bank.LEFT else Bank.RIGHT
                 legsCache[key] = CachedLegs(legs, bank == Bank.LEFT)
@@ -510,8 +503,8 @@ class OrderAccessibilityService : AccessibilityService() {
             val r = pr.second
             val ph = r.perHour
             val star = if (ph != null && ph == best && results.size > 1) "★ " else ""
-            val top = pr.first.bottom - (32f * scale * dens).toInt()
-            chips.add(ChipSpec(star + Format.chip(r), r.level, win[2] - (8f * dens).toInt(), top))
+            val top = pr.first.rowCy - (14f * scale * dens).toInt()
+            chips.add(ChipSpec(star + Format.chip(r), r.level, pr.first.perKmLeft - (8f * dens).toInt(), top))
         }
         hud.showChips(chips, scale)
     }

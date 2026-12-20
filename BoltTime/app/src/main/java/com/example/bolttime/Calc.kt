@@ -45,7 +45,11 @@ object Calc {
 
     fun commissionPct(o: Offer, now: LocalDateTime, p: Params): Double {
         if (!o.priceGross) return 0.0
-        val base = if (o.cash == true) p.commCash else p.commCard
+        val base = when (o.cash) {
+            true -> p.commCash
+            false -> p.commCard
+            null -> (p.commCash + p.commCard) / 2.0
+        }
         val extra = if (!now.toLocalDate().isBefore(NEW_RULES)) p.commExtra else 0.0
         return base + extra
     }

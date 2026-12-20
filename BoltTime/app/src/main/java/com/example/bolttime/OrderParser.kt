@@ -169,7 +169,8 @@ object BoltParser {
     }
 }
 
-class ListCard(val offer: Offer, val top: Int, val bottom: Int)
+/** rowCy — середина строки с ценой, perKmLeft — левый край надписи «₴/км» (метка рисуется слева от неё). */
+class ListCard(val offer: Offer, val top: Int, val bottom: Int, val rowCy: Int, val perKmLeft: Int)
 
 /** Uklon Driver: подробности одного заказа и список «Ефір». */
 object UklonParser {
@@ -311,7 +312,8 @@ object UklonParser {
                 toDistrict = district(a2),
             )
             if (offer.price == null) continue
-            out.add(ListCard(offer, top, bottom))
+            val pk = inCard.firstOrNull { Parse.perKmRe.containsMatchIn(it.text) }
+            out.add(ListCard(offer, top, bottom, p.cy, pk?.l ?: (win[2] - (win[2] - win[0]) / 3)))
         }
         return out
     }
