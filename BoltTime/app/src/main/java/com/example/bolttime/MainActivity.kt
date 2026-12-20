@@ -2,6 +2,9 @@ package com.example.bolttime
 
 import android.Manifest
 import android.app.Activity
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Typeface
@@ -20,15 +23,16 @@ import android.widget.Toast
 class MainActivity : Activity() {
     private lateinit var status: TextView
     private lateinit var dumpView: TextView
+    private val edits = LinkedHashMap<String, EditText>()
+    private val checks = LinkedHashMap<String, CheckBox>()
 
     private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        val cfg = Cfg.load(this)
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(16), dp(16), dp(16), dp(40))
+            setPadding(dp(16), dp(16), dp(16), dp(48))
         }
 
         fun label(t: String, size: Float = 14f, bold: Boolean = false): TextView =
@@ -39,73 +43,100 @@ class MainActivity : Activity() {
                 setPadding(0, dp(10), 0, dp(4))
             }.also { root.addView(it) }
 
-        fun input(h: String, value: String, type: Int = InputType.TYPE_CLASS_TEXT): EditText =
-            EditText(this).apply {
-                hint = h
-                setText(value)
-                inputType = type
-            }.also { root.addView(it) }
-
         fun button(t: String, onClick: () -> Unit): Button =
             Button(this).apply {
                 text = t
                 setOnClickListener { onClick() }
             }.also { root.addView(it) }
 
-        label("Bolt Time", 24f, true)
+        label("УклонБолт", 26f, true)
         status = label("")
-        button("1. Разрешить геолокацию") { requestLocation() }
-        button("2. Включить службу доступности") {
+
+        label("Включение (один раз)", 18f, true)
+        button("1. Разрешить геолокацию (выберите «Всегда»)") { requestLocation() }
+        button("2. Включить службу доступности «УклонБолт»") {
             startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
         }
 
         label("Настройки", 18f, true)
-        val key = input("Google API key (включён Routes API)", cfg.apiKey)
-        val city = input("Город (добавляется к адресам)", cfg.city)
-        val region = input("Код страны, 2 буквы (необязательно)", cfg.region)
-        val target = input(
-            "Целевой доход в час (0 = не красить)",
-            if (cfg.targetPerHour > 0) cfg.targetPerHour.toString() else "",
-            InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL
-        )
-        val debug = CheckBox(this).apply {
-            text = "Режим отладки (запоминать тексты с экрана Bolt)"
-            isChecked = cfg.debug
-        }.also { root.addView(it) }
-
-        fun save() {
-            Cfg.save(
-                this@MainActivity,
-                key.text.toString(), city.text.toString(), region.text.toString(),
-                target.text.toString(), debug.isChecked
-            )
+        for (f in Cfg.FIELDS) {
+            label(f.label, 13f)
+            val e = EditText(this).apply {
+                setText(Cfg.rawString(this@MainActivity, f.key, f.def))
+                inputType = if (f.numeric) InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL else InputType.TYPE_CLASS_TEXT
+                hint = f.def
+            }
+            root.addView(e)
+            edits[f.key] = e
+        }
+        for (b in Cfg.BOOLS) {
+            val c = CheckBox(this).apply {
+                text = b.label
+                isChecked = Cfg.rawBool(this@MainActivity, b.key, b.def)
+            }
+            root.addView(c)
+            checks[b.key] = c
         }
         button("Сохранить") {
             save()
             Toast.makeText(this, "Сохранено", Toast.LENGTH_SHORT).show()
+            refresh()
         }
 
-        label("Тест без Bolt", 18f, true)
-        val ta = input("Точка A (адрес)", "")
-        val tb = input("Точка B (адрес)", "")
+        label("Проверка без заказа", 18f, true)
+        val ta = EditText(this).apply { hint = "Точка A (откуда ехать пассажиру)" }
+        val tb = EditText(this).apply { hint = "Точка B (куда)" }
+        val tp = EditText(this).apply {
+            hint = "Цена, ₴ (после комиссии)"
+            setText("250")
+            inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL
+        }
+        root.addView(ta)
+        root.addView(tb)
+        root.addView(tp)
         button("Проверить расчёт") {
             save()
             val s = OrderAccessibilityService.instance
             if (s == null) {
                 Toast.makeText(this, "Сначала включите службу доступности", Toast.LENGTH_LONG).show()
             } else {
-                s.runTest(ta.text.toString(), tb.text.toString())
-                Toast.makeText(this, "Смотрите плашку в углу экрана", Toast.LENGTH_SHORT).show()
+                val price = tp.text.toString().replace(',', '.').toDoubleOrNull() ?: 250.0
+                s.runTest(ta.text.toString(), tb.text.toString(), price)
+                Toast.makeText(this, "Сверните приложение: плашка появится на экране на 30 секунд", Toast.LENGTH_LONG).show()
             }
         }
 
-        label("Калибровка", 18f, true)
-        button("Показать, что видно на экране Bolt") {
-            dumpView.text = Cfg.dump(this).ifBlank { "Пока пусто. Включите отладку, откройте Bolt с заказом, вернитесь сюда." }
+        label("История и статистика", 18f, true)
+        button("Открыть историю заказов") { startActivity(Intent(this, HistoryActivity::class.java)) }
+
+        label("Калибровка (если что-то не читается)", 18f, true)
+        button("Показать, что видно на экранах") {
+            dumpView.text = Cfg.allDumps(this).ifBlank {
+                "Пока пусто. Включите отладку, откройте Uklon или Bolt с заказом, затем вернитесь сюда."
+            }
         }
-        dumpView = label("", 12f)
+        button("Скопировать всё в буфер обмена") {
+            val text = Cfg.allDumps(this)
+            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            cm.setPrimaryClip(ClipData.newPlainText("dump", text))
+            Toast.makeText(this, "Скопировано (" + text.length + " символов). Вставьте в чат", Toast.LENGTH_LONG).show()
+        }
+        button("Стереть записанные экраны") {
+            Cfg.clearDumps(this)
+            dumpView.text = ""
+        }
+        dumpView = label("", 11f)
+        dumpView.typeface = Typeface.MONOSPACE
 
         setContentView(ScrollView(this).apply { addView(root) })
+    }
+
+    private fun save() {
+        val sv = LinkedHashMap<String, String>()
+        for ((k, e) in edits) sv[k] = e.text.toString()
+        val bv = LinkedHashMap<String, Boolean>()
+        for ((k, c) in checks) bv[k] = c.isChecked
+        Cfg.save(this, sv, bv)
     }
 
     override fun onResume() {
@@ -118,10 +149,13 @@ class MainActivity : Activity() {
     private fun refresh() {
         val fine = granted(Manifest.permission.ACCESS_FINE_LOCATION)
         val bg = Build.VERSION.SDK_INT < 29 || granted(Manifest.permission.ACCESS_BACKGROUND_LOCATION)
-        val svc = OrderAccessibilityService.instance != null
-        status.text = "Геолокация: ${if (fine) "✅" else "❌"}\n" +
-            "Геолокация «всегда»: ${if (bg) "✅" else "❌"}\n" +
-            "Служба доступности: ${if (svc) "✅ работает" else "❌ выключена"}"
+        val svc = OrderAccessibilityService.instance
+        val sb = StringBuilder()
+        sb.append("Геолокация: ").append(if (fine) "✅" else "❌").append("\n")
+        sb.append("Геолокация «всегда»: ").append(if (bg) "✅" else "❌").append("\n")
+        sb.append("Служба доступности: ").append(if (svc != null) "✅ работает" else "❌ выключена").append("\n")
+        if (svc != null) sb.append(svc.status())
+        status.text = sb.toString()
     }
 
     private fun requestLocation() {

@@ -1,5 +1,6 @@
 package com.example.bolttime
 
+import android.content.Context
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
@@ -9,21 +10,22 @@ import java.net.URLEncoder
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 
-sealed class Waypoint {
-    data class Coord(val lat: Double, val lng: Double) : Waypoint()
-    data class Addr(val text: String) : Waypoint()
-}
+data class Coord(val lat: Double, val lng: Double)
 
-data class Leg(val seconds: Int, val meters: Int)
+/** liveSec — время с учётом пробок сейчас, freeSec — без пробок. */
+data class Leg(val liveSec: Int, val freeSec: Int, val meters: Int)
 
-/** Маршруты и поиск адресов через TomTom (бесплатный тариф, карта не нужна). */
+/** Адреса и маршруты через TomTom (бесплатный тариф, карта не нужна). */
 object RouteEstimator {
-    private val cache = ConcurrentHashMap<String, Waypoint.Coord>()
+    /** Берём с запасом ниже бесплатного дневного лимита. */
+    const val DAILY_LIMIT = 2200
 
-    @Volatile
-    private var bias: Waypoint.Coord? = null
+    private val cache = ConcurrentHashMap<String, Coord>()
 
-    private fun get(url: String): String {
+    fun quotaOk(ctx: Context, need: Int): Boolean = Cfg.quotaToday(ctx) + need <= DAILY_LIMIT
+
+    private fun httpGet(ctx: Context, url: String): String {
+        Cfg.quotaAdd(ctx, 1)
         val conn = URL(url).openConnection() as HttpURLConnection
         try {
             conn.connectTimeout = 8000
@@ -32,9 +34,12 @@ object RouteEstimator {
             val stream = if (code in 200..299) conn.inputStream else conn.errorStream
             val text = stream?.bufferedReader()?.use { it.readText() } ?: ""
             if (code !in 200..299) {
-                val msg = runCatching { JSONObject(text).getJSONObject("detailedError").getString("message") }
-                    .getOrDefault(text.take(120).ifBlank { "HTTP $code" })
-                error("TomTom: $msg")
+                val msg = try {
+                    JSONObject(text).getJSONObject("detailedError").getString("message")
+                } catch (e: Exception) {
+                    if (text.isBlank()) "HTTP $code" else text.take(100)
+                }
+                throw IllegalStateException("TomTom: $msg")
             }
             return text
         } finally {
@@ -42,42 +47,39 @@ object RouteEstimator {
         }
     }
 
-    private fun geocode(cfg: Config, address: String): Waypoint.Coord {
-        cache[address]?.let { return it }
-        val q = URLEncoder.encode(address, "UTF-8").replace("+", "%20")
-        val sb = StringBuilder("https://api.tomtom.com/search/2/search/$q.json?key=${cfg.apiKey}&limit=1")
-        if (cfg.region.length == 2) sb.append("&countrySet=${cfg.region}")
-        bias?.let {
-            sb.append("&lat=${String.format(Locale.US, "%.5f", it.lat)}")
-            sb.append("&lon=${String.format(Locale.US, "%.5f", it.lng)}&radius=60000")
+    private fun f5(v: Double): String = String.format(Locale.US, "%.5f", v)
+    private fun f6(v: Double): String = String.format(Locale.US, "%.6f", v)
+
+    /** Координаты адреса. null, если адрес не найден. */
+    suspend fun geocode(ctx: Context, cfg: Config, raw: String, bias: Coord?): Coord? = withContext(Dispatchers.IO) {
+        for (q in AddrNorm.candidates(raw, cfg.city)) {
+            val cached = cache[q]
+            if (cached != null) return@withContext cached
+            val enc = URLEncoder.encode(q, "UTF-8").replace("+", "%20")
+            val sb = StringBuilder("https://api.tomtom.com/search/2/search/$enc.json?key=${cfg.apiKey}&limit=1")
+            if (cfg.region.length == 2) sb.append("&countrySet=${cfg.region}")
+            if (bias != null) sb.append("&lat=${f5(bias.lat)}&lon=${f5(bias.lng)}&radius=60000")
+            val results = JSONObject(httpGet(ctx, sb.toString())).optJSONArray("results")
+            if (results != null && results.length() > 0) {
+                val pos = results.getJSONObject(0).getJSONObject("position")
+                val c = Coord(pos.getDouble("lat"), pos.getDouble("lon"))
+                cache[q] = c
+                return@withContext c
+            }
         }
-        val results = JSONObject(get(sb.toString())).optJSONArray("results")
-        if (results == null || results.length() == 0) error("Адрес не найден: $address")
-        val pos = results.getJSONObject(0).getJSONObject("position")
-        val c = Waypoint.Coord(pos.getDouble("lat"), pos.getDouble("lon"))
-        cache[address] = c
-        return c
+        null
     }
 
-    private fun resolve(cfg: Config, w: Waypoint): Waypoint.Coord = when (w) {
-        is Waypoint.Coord -> w
-        is Waypoint.Addr -> geocode(cfg, w.text)
-    }
-
-    /** Время и расстояние с учётом текущих пробок. */
-    suspend fun route(cfg: Config, from: Waypoint, to: Waypoint): Leg {
-        if (from is Waypoint.Coord) bias = from
-        return withContext(Dispatchers.IO) {
-            val a = resolve(cfg, from)
-            val b = resolve(cfg, to)
-            fun f(d: Double) = String.format(Locale.US, "%.6f", d)
-            val url = "https://api.tomtom.com/routing/1/calculateRoute/" +
-                "${f(a.lat)},${f(a.lng)}:${f(b.lat)},${f(b.lng)}/json" +
-                "?key=${cfg.apiKey}&traffic=true&travelMode=car&routeType=fastest"
-            val routes = JSONObject(get(url)).optJSONArray("routes")
-            if (routes == null || routes.length() == 0) error("Маршрут не найден")
-            val s = routes.getJSONObject(0).getJSONObject("summary")
-            Leg(s.getInt("travelTimeInSeconds"), s.optInt("lengthInMeters", 0))
-        }
+    /** Маршрут между двумя точками: время с пробками, без пробок и длина. */
+    suspend fun route(ctx: Context, cfg: Config, a: Coord, b: Coord): Leg = withContext(Dispatchers.IO) {
+        val url = "https://api.tomtom.com/routing/1/calculateRoute/" +
+            "${f6(a.lat)},${f6(a.lng)}:${f6(b.lat)},${f6(b.lng)}/json" +
+            "?key=${cfg.apiKey}&traffic=true&travelMode=car&routeType=fastest&computeTravelTimeFor=all"
+        val routes = JSONObject(httpGet(ctx, url)).optJSONArray("routes")
+        if (routes == null || routes.length() == 0) throw IllegalStateException("Маршрут не найден")
+        val s = routes.getJSONObject(0).getJSONObject("summary")
+        val live = s.getInt("travelTimeInSeconds")
+        val free = s.optInt("noTrafficTravelTimeInSeconds", live)
+        Leg(live, if (free > 0) free else live, s.optInt("lengthInMeters", 0))
     }
 }

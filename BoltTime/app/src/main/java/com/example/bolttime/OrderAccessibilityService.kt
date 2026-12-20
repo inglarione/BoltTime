@@ -1,157 +1,576 @@
 package com.example.bolttime
 
 import android.accessibilityservice.AccessibilityService
-import android.os.SystemClock
+import android.content.Intent
+import android.graphics.Rect
+import android.os.Handler
+import android.os.Looper
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import android.widget.Toast
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import java.time.LocalDateTime
 import java.util.Locale
-import kotlin.math.roundToInt
 
+/**
+ * Читает экраны Bolt Driver и Uklon Driver (в том числе когда они рядом в разделённом экране),
+ * считает реальное время заказа и доход в час, рисует плашку и метки. Ничего не нажимает.
+ */
 class OrderAccessibilityService : AccessibilityService() {
-
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
-    private lateinit var overlay: Overlay
-    private var job: Job? = null
-    private var hideJob: Job? = null
-    private var scanPending = false
-    private var lastKey = ""
-    private var lastKeyTime = 0L
-    private var lastDump = 0L
-
-    override fun onServiceConnected() {
-        super.onServiceConnected()
-        overlay = Overlay(this)
-        instance = this
-    }
-
-    override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-        if (event?.packageName?.toString() != BOLT_PKG) return
-        if (scanPending) return
-        scanPending = true
-        scope.launch {
-            delay(400) // даём экрану дорисоваться и не сканируем на каждый чих
-            scanPending = false
-            scan()
-        }
-    }
-
-    private fun scan() {
-        val root = rootInActiveWindow ?: return
-        if (root.packageName?.toString() != BOLT_PKG) return
-        val texts = ArrayList<String>()
-        collect(root, texts)
-        if (texts.isEmpty()) return
-
-        val cfg = Cfg.load(this)
-        val now = SystemClock.elapsedRealtime()
-        if (cfg.debug && now - lastDump > 1000) {
-            lastDump = now
-            Cfg.saveDump(this, texts.joinToString("\n") { "• $it" })
-        }
-
-        val order = OrderParser.parse(texts) ?: return
-        val key = order.from + "|" + order.to
-        if (key == lastKey && now - lastKeyTime < 90_000) return
-        lastKey = key
-        lastKeyTime = now
-        handle(order)
-    }
-
-    private fun collect(n: AccessibilityNodeInfo?, out: MutableList<String>) {
-        if (n == null) return
-        val t = n.text?.toString()?.trim().orEmpty()
-        if (t.isNotEmpty()) out.add(t)
-        val d = n.contentDescription?.toString()?.trim().orEmpty()
-        if (d.isNotEmpty() && d != t) out.add(d)
-        for (i in 0 until n.childCount) collect(n.getChild(i), out)
-    }
-
-    fun runTest(a: String, b: String) = handle(OrderParser.Order(a, b, null, null))
-
-    private fun handle(order: OrderParser.Order) {
-        job?.cancel()
-        job = scope.launch {
-            val cfg = Cfg.load(this@OrderAccessibilityService)
-            if (cfg.apiKey.isBlank()) {
-                overlay.show("Укажите API-ключ в приложении Bolt Time", Overlay.RED)
-                return@launch
-            }
-            overlay.show("⏳ Считаю…", Overlay.GREY)
-            try {
-                val loc = Locator.current(this@OrderAccessibilityService)
-                    ?: error("нет геолокации (разрешите «Всегда» и включите GPS)")
-                val a = q(order.from, cfg.city)
-                val b = q(order.to, cfg.city)
-                val (toA, ab) = coroutineScope {
-                    val x = async { RouteEstimator.route(cfg, Waypoint.Coord(loc.latitude, loc.longitude), Waypoint.Addr(a)) }
-                    val y = async { RouteEstimator.route(cfg, Waypoint.Addr(a), Waypoint.Addr(b)) }
-                    x.await() to y.await()
-                }
-                val total = toA.seconds + ab.seconds
-                var text = "⏱ ${min(total)} мин всего\n" +
-                    "🚗 ${min(toA.seconds)} до клиента + ${min(ab.seconds)} в поездке\n" +
-                    "📏 ${km(toA.meters)} + ${km(ab.meters)} = ${km(toA.meters + ab.meters)} км"
-                var color = Overlay.GREY
-                val price = order.price
-                if (price != null && total > 0) {
-                    val perHour = price / (total / 3600.0)
-                    text += "\n💰 ${price.roundToInt()} ${order.currency ?: ""} → ${perHour.roundToInt()}/час"
-                    if (cfg.targetPerHour > 0) {
-                        color = when {
-                            perHour >= cfg.targetPerHour -> Overlay.GREEN
-                            perHour >= cfg.targetPerHour * 0.7 -> Overlay.AMBER
-                            else -> Overlay.RED
-                        }
-                    }
-                }
-                overlay.show(text, color)
-                hideJob?.cancel()
-                hideJob = scope.launch {
-                    delay(45_000)
-                    overlay.hide()
-                }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                overlay.show("⚠ ${e.message ?: "ошибка"}", Overlay.RED)
-            }
-        }
-    }
-
-    private fun q(addr: String, city: String) =
-        if (city.isBlank() || addr.contains(city, ignoreCase = true)) addr else "$addr, $city"
-
-    private fun min(sec: Int) = (sec + 59) / 60
-    private fun km(m: Int) = String.format(Locale.US, "%.1f", m / 1000.0)
-
-    override fun onInterrupt() {}
-
-    override fun onUnbind(intent: android.content.Intent?): Boolean {
-        instance = null
-        overlay.hide()
-        return super.onUnbind(intent)
-    }
-
-    override fun onDestroy() {
-        instance = null
-        scope.cancel()
-        super.onDestroy()
-    }
 
     companion object {
         const val BOLT_PKG = "ee.mtakso.driver"
 
         @Volatile
         var instance: OrderAccessibilityService? = null
+    }
+
+    private class CachedLegs(val legs: Legs, val leftDrop: Boolean)
+    private class Shown(val offer: Offer, val result: Result, val ts: Long)
+
+    private class Active(val src: Src, val offer: Offer, val result: Result, val t0: Long) {
+        var tWait = 0L
+        var tTrip = 0L
+        var noneSince = 0L
+    }
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+    private val handler = Handler(Looper.getMainLooper())
+    private lateinit var hud: Hud
+    private lateinit var traffic: TrafficMonitor
+
+    private var scanPending = false
+    private var watched: Set<String> = setOf(BOLT_PKG)
+    private var uklonPkgs: Set<String> = emptySet()
+    private var lastPkgLookup = 0L
+    private var lastWatchedSeen = 0L
+
+    private var shownKey: String? = null
+    private var hiddenKey: String? = null
+
+    private val legsCache = HashMap<String, CachedLegs>()
+    private val inflight = HashSet<String>()
+    private val failedAt = HashMap<String, Long>()
+
+    private var calibCalib = 1.0
+    private var calibWait = 6.0
+    private var calibAt = 0L
+
+    private val lastShown = HashMap<Src, Shown>()
+    private var active: Active? = null
+
+    private var testOffer: Offer? = null
+    private var testUntil = 0L
+
+    private val dumpHash = HashMap<String, Int>()
+    private val dumpAt = HashMap<String, Long>()
+
+    @Volatile var lastError: String = ""
+    @Volatile var lastScan: String = "ещё не сканировали"
+
+    // ------------------------------------------------------------------ жизненный цикл
+
+    override fun onServiceConnected() {
+        super.onServiceConnected()
+        instance = this
+        hud = Hud(this, { onPanelTap() }, { onPanelLong() })
+        traffic = TrafficMonitor(this, scope) { System.currentTimeMillis() - lastWatchedSeen < 3 * 60_000L }
+        traffic.start()
+        refreshPackages(true)
+        handler.postDelayed(tickRunnable, 10_000L)
+        scheduleScan(300L)
+    }
+
+    override fun onInterrupt() {}
+
+    override fun onUnbind(intent: Intent?): Boolean {
+        shutdown()
+        return super.onUnbind(intent)
+    }
+
+    override fun onDestroy() {
+        shutdown()
+        super.onDestroy()
+    }
+
+    private fun shutdown() {
+        handler.removeCallbacksAndMessages(null)
+        if (::traffic.isInitialized) traffic.stop()
+        if (::hud.isInitialized) hud.hideAll()
+        scope.cancel()
+        instance = null
+    }
+
+    private val tickRunnable = object : Runnable {
+        override fun run() {
+            try {
+                tick()
+            } catch (e: Exception) {
+                lastError = "tick: " + (e.message ?: e.javaClass.simpleName)
+            }
+            handler.postDelayed(this, 10_000L)
+        }
+    }
+
+    private fun tick() {
+        val now = System.currentTimeMillis()
+        refreshPackages(false)
+        val a = active
+        if (a != null) {
+            if (a.noneSince > 0 && now - a.noneSince > 45_000L) finishRide(a)
+            else if (now - a.t0 > 3 * 3600_000L) active = null
+        }
+        if (legsCache.size > 150) legsCache.clear()
+        if (failedAt.size > 150) failedAt.clear()
+        scheduleScan(0L)
+    }
+
+    // ------------------------------------------------------------------ какие приложения слушаем
+
+    private fun findUklon(cfg: Config): Set<String> {
+        if (cfg.uklonPkg.isNotBlank()) return setOf(cfg.uklonPkg)
+        val found = LinkedHashSet<String>()
+        try {
+            val i = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+            @Suppress("DEPRECATION")
+            val list = packageManager.queryIntentActivities(i, 0)
+            for (ri in list) {
+                val pkg = ri.activityInfo.packageName
+                if (pkg == packageName) continue
+                val label = ri.loadLabel(packageManager).toString().lowercase()
+                if (label.contains("uklon") || label.contains("уклон")) found.add(pkg)
+            }
+        } catch (e: Exception) {
+            lastError = "поиск Uklon: " + (e.message ?: "?")
+        }
+        return found
+    }
+
+    private fun refreshPackages(force: Boolean) {
+        val now = System.currentTimeMillis()
+        if (!force && uklonPkgs.isNotEmpty() && now - lastPkgLookup < 10 * 60_000L) return
+        if (!force && uklonPkgs.isEmpty() && now - lastPkgLookup < 60_000L) return
+        lastPkgLookup = now
+        val cfg = Cfg.load(this)
+        val found = findUklon(cfg)
+        val all = LinkedHashSet<String>()
+        all.add(BOLT_PKG)
+        all.addAll(found)
+        if (all != watched || force) {
+            watched = all
+            uklonPkgs = found
+            try {
+                val info = serviceInfo
+                if (info != null) {
+                    info.packageNames = all.toTypedArray()
+                    serviceInfo = info
+                }
+            } catch (e: Exception) {
+                lastError = "packageNames: " + (e.message ?: "?")
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ события
+
+    override fun onAccessibilityEvent(event: AccessibilityEvent?) {
+        if (event == null || !::hud.isInitialized) return
+        val pkg = event.packageName?.toString()
+        if (pkg != null && pkg == packageName) return
+        if (pkg != null && pkg !in watched && event.eventType != AccessibilityEvent.TYPE_WINDOWS_CHANGED) return
+        scheduleScan(250L)
+    }
+
+    private fun scheduleScan(delay: Long) {
+        if (scanPending) return
+        scanPending = true
+        handler.postDelayed({
+            scanPending = false
+            try {
+                scan()
+            } catch (e: Exception) {
+                lastError = "scan: " + (e.message ?: e.javaClass.simpleName)
+            }
+        }, delay)
+    }
+
+    // ------------------------------------------------------------------ чтение экрана
+
+    private fun collect(root: AccessibilityNodeInfo): List<Node> {
+        val out = ArrayList<Node>()
+        val r = Rect()
+        fun walk(n: AccessibilityNodeInfo?, depth: Int) {
+            if (n == null || depth > 40 || out.size > 700) return
+            if (n.isVisibleToUser) {
+                val t = (n.text ?: n.contentDescription)?.toString()?.trim()
+                if (!t.isNullOrEmpty()) {
+                    n.getBoundsInScreen(r)
+                    if (r.width() > 0 && r.height() > 0) out.add(Node(t, r.left, r.top, r.right, r.bottom))
+                }
+            }
+            for (i in 0 until n.childCount) walk(n.getChild(i), depth + 1)
+        }
+        walk(root, 0)
+        return out
+    }
+
+    private class Screen(val nodes: List<Node>, val win: IntArray)
+
+    private fun scan() {
+        val cfg = Cfg.load(this)
+        var bolt: Screen? = null
+        var uklon: Screen? = null
+
+        val wins = try { windows } catch (e: Exception) { emptyList<android.view.accessibility.AccessibilityWindowInfo>() }
+        val rect = Rect()
+        for (w in wins) {
+            val root = w.root ?: continue
+            val pkg = root.packageName?.toString() ?: continue
+            if (pkg != BOLT_PKG && pkg !in uklonPkgs) continue
+            w.getBoundsInScreen(rect)
+            val s = Screen(collect(root), intArrayOf(rect.left, rect.top, rect.right, rect.bottom))
+            if (pkg == BOLT_PKG) bolt = s else uklon = s
+        }
+        if (wins.isEmpty()) {
+            val root = rootInActiveWindow
+            val pkg = root?.packageName?.toString()
+            if (root != null && pkg != null) {
+                val dm = resources.displayMetrics
+                val s = Screen(collect(root), intArrayOf(0, 0, dm.widthPixels, dm.heightPixels))
+                if (pkg == BOLT_PKG) bolt = s else if (pkg in uklonPkgs) uklon = s
+            }
+        }
+
+        val now = System.currentTimeMillis()
+        if (bolt != null || uklon != null) lastWatchedSeen = now
+
+        var focus: Offer? = null
+        var cards: List<ListCard> = emptyList()
+        var uklonWin: IntArray? = null
+        val sb = StringBuilder()
+
+        if (bolt != null) {
+            val offer = BoltParser.parse(bolt.nodes)
+            val phase = PhaseDetector.bolt(bolt.nodes)
+            sb.append("Bolt: ").append(bolt.nodes.size).append(" текстов, ")
+                .append(if (offer != null) "заказ найден" else "заказа нет").append(", этап ").append(phase).append("\n")
+            if (offer != null) focus = offer
+            trackPhase(Src.BOLT, phase, now)
+            if (cfg.debug) {
+                val slot = if (offer != null) "bolt_offer" else if (phase != Phase.NONE) "bolt_active_$phase" else "bolt_other"
+                dump(slot, "ee.mtakso.driver", bolt)
+            }
+        }
+        if (uklon != null) {
+            val detail = UklonParser.parseDetail(uklon.nodes)
+            val phase = PhaseDetector.uklon(uklon.nodes)
+            if (detail != null) {
+                if (focus == null) focus = detail
+            } else if (phase == Phase.NONE) {
+                cards = UklonParser.parseList(uklon.nodes, uklon.win)
+                uklonWin = uklon.win
+            }
+            sb.append("Uklon: ").append(uklon.nodes.size).append(" текстов, ")
+                .append(if (detail != null) "заказ найден" else "карточек: " + cards.size).append(", этап ").append(phase).append("\n")
+            trackPhase(Src.UKLON, phase, now)
+            if (cfg.debug) {
+                val slot = if (detail != null) "uklon_detail" else if (phase != Phase.NONE) "uklon_active_$phase"
+                else if (cards.isNotEmpty()) "uklon_list" else "uklon_other"
+                dump(slot, uklonPkgs.firstOrNull() ?: "uklon", uklon)
+            }
+        }
+        if (bolt == null && uklon == null) sb.append("ни Bolt, ни Uklon на экране нет\n")
+        lastScan = sb.toString().trim()
+
+        if (focus == null && testOffer != null && now < testUntil) focus = testOffer
+
+        render(cfg, focus, cards, uklonWin)
+    }
+
+    // ------------------------------------------------------------------ расчёт
+
+    private fun calibParams(cfg: Config, now: Long): Pair<Double, Double> {
+        if (!cfg.autoCalib) return Pair(cfg.manualCalib, cfg.waitMin)
+        if (now - calibAt > 60_000L) {
+            try {
+                val rides = HistoryDb.get(this).recent(300)
+                calibCalib = Stats.calibFactor(rides)
+                calibWait = Stats.waitMedian(rides) ?: cfg.waitMin
+            } catch (e: Exception) {
+                calibCalib = 1.0
+                calibWait = cfg.waitMin
+            }
+            calibAt = now
+        }
+        return Pair(calibCalib, calibWait)
+    }
+
+    private fun trafficFactor(ldt: LocalDateTime): Double = traffic.cityIndex() ?: Calc.defaultTraffic(ldt)
+
+    private fun textLeft(o: Offer): Boolean =
+        Geo.bankByText(o.toDistrict) == Bank.LEFT || Geo.bankByText(o.to) == Bank.LEFT
+
+    private fun fallbackLegs(o: Offer): Legs? {
+        val tm = o.appTripMin ?: return null
+        val pm = o.appPickupMin ?: 4
+        return Legs(pm.toDouble(), tm.toDouble(), o.pickupKm ?: 0.0, o.tripKm ?: 0.0, 0.0, false)
+    }
+
+    private fun evaluate(cfg: Config, o: Offer, useExact: Boolean): Result? {
+        val ldt = LocalDateTime.now()
+        val nowMs = System.currentTimeMillis()
+        val cp = calibParams(cfg, nowMs)
+        val p = Cfg.params(cfg, cp.first, cp.second)
+        val cached = if (useExact) legsCache[o.key] else null
+        val legs = cached?.legs ?: Calc.quickLegs(o, trafficFactor(ldt)) ?: fallbackLegs(o) ?: return null
+        val leftDrop = cached?.leftDrop ?: textLeft(o)
+        return Calc.evaluate(o, legs, ldt, leftDrop, Cfg.homeActive(this), p)
+    }
+
+    private fun maybeFetchExact(cfg: Config, o: Offer) {
+        val key = o.key
+        if (legsCache.containsKey(key) || inflight.contains(key)) return
+        if (cfg.apiKey.isBlank()) {
+            lastError = "нет ключа TomTom: считаю по километрам"
+            return
+        }
+        val failed = failedAt[key]
+        if (failed != null && System.currentTimeMillis() - failed < 60_000L) return
+        if (!RouteEstimator.quotaOk(this, 4)) {
+            lastError = "лимит запросов TomTom на сегодня исчерпан: считаю по километрам"
+            return
+        }
+        inflight.add(key)
+        scope.launch {
+            try {
+                val loc = Locator.current(this@OrderAccessibilityService)
+                val bias = if (loc != null) Coord(loc.latitude, loc.longitude) else null
+                val a = RouteEstimator.geocode(this@OrderAccessibilityService, cfg, o.from, bias)
+                    ?: throw IllegalStateException("адрес подачи не найден: " + o.from)
+                val b = RouteEstimator.geocode(this@OrderAccessibilityService, cfg, o.to, bias ?: a)
+                    ?: throw IllegalStateException("адрес назначения не найден: " + o.to)
+                val trip = RouteEstimator.route(this@OrderAccessibilityService, cfg, a, b)
+                var pickMin: Double
+                var pickKm: Double
+                var pickDelay: Double
+                if (bias != null) {
+                    val pk = RouteEstimator.route(this@OrderAccessibilityService, cfg, bias, a)
+                    pickMin = pk.liveSec / 60.0
+                    pickKm = pk.meters / 1000.0
+                    pickDelay = (pk.liveSec - pk.freeSec) / 60.0
+                } else {
+                    val f = trafficFactor(LocalDateTime.now())
+                    pickKm = o.pickupKm ?: 2.5
+                    pickMin = Calc.quickMin(pickKm, f)
+                    pickDelay = pickMin - Calc.quickMin(pickKm, 1.0)
+                }
+                val tripMin = trip.liveSec / 60.0
+                val tripDelay = (trip.liveSec - trip.freeSec) / 60.0
+                var bank = Geo.bank(b.lat, b.lng)
+                if (bank == Bank.UNKNOWN) bank = if (textLeft(o)) Bank.LEFT else Bank.RIGHT
+                legsCache[key] = CachedLegs(
+                    Legs(pickMin, tripMin, pickKm, trip.meters / 1000.0, Math.max(0.0, pickDelay + tripDelay), true),
+                    bank == Bank.LEFT
+                )
+                lastError = ""
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                failedAt[key] = System.currentTimeMillis()
+                lastError = e.message ?: e.javaClass.simpleName
+            } finally {
+                inflight.remove(key)
+            }
+            scheduleScan(0L)
+        }
+    }
+
+    // ------------------------------------------------------------------ показ
+
+    private fun render(cfg: Config, focus: Offer?, cards: List<ListCard>, win: IntArray?) {
+        val scale = cfg.uiScale.toFloat()
+        if (focus != null) {
+            hud.clearChips()
+            val r = evaluate(cfg, focus, true)
+            if (r == null) {
+                hud.showPanel(Level.GREY, "нет данных", listOf("Не удалось прочитать км или время заказа"), scale)
+                shownKey = focus.key
+                return
+            }
+            if (focus !== testOffer) maybeFetchExact(cfg, focus)
+            if (focus !== testOffer) {
+                lastShown[focus.src] = Shown(focus, r, System.currentTimeMillis())
+            }
+            shownKey = focus.key
+            if (hiddenKey == focus.key) {
+                hud.hidePanel()
+                return
+            }
+            hud.showPanel(r.level, Format.headline(r), Format.lines(r, focus, traffic.cityIndex(), Cfg.homeActive(this)), scale)
+            return
+        }
+
+        shownKey = null
+        hiddenKey = null
+        hud.hidePanel()
+
+        if (cards.isEmpty() || win == null) {
+            hud.clearChips()
+            return
+        }
+        val dens = resources.displayMetrics.density
+        val chips = ArrayList<ChipSpec>()
+        for (c in cards) {
+            val r = evaluate(cfg, c.offer, false) ?: continue
+            val top = c.bottom - (30f * scale * dens).toInt()
+            chips.add(ChipSpec(Format.chip(r), r.level, win[2] - (8f * dens).toInt(), top))
+        }
+        hud.showChips(chips, scale)
+    }
+
+    private fun onPanelTap() {
+        hiddenKey = shownKey
+        hud.hidePanel()
+    }
+
+    private fun onPanelLong() {
+        val on = !Cfg.homeActive(this)
+        Cfg.setHome(this, on)
+        Toast.makeText(
+            this,
+            if (on) "Режим «еду домой» включён на 3 часа: левый берег не штрафуется" else "Режим «еду домой» выключен",
+            Toast.LENGTH_LONG
+        ).show()
+        scheduleScan(0L)
+    }
+
+    /** Проверка расчёта без Bolt/Uklon: показывает плашку на 30 секунд. */
+    fun runTest(from: String, to: String, price: Double) {
+        testOffer = Offer(Src.BOLT, from, to, price, false, 2.5, null, null, null, null, false)
+        testUntil = System.currentTimeMillis() + 30_000L
+        hiddenKey = null
+        // для теста нужен километраж: берём из TomTom, поэтому сразу считаем точно
+        val cfg = Cfg.load(this)
+        scope.launch {
+            try {
+                val loc = Locator.current(this@OrderAccessibilityService)
+                val bias = if (loc != null) Coord(loc.latitude, loc.longitude) else null
+                val a = RouteEstimator.geocode(this@OrderAccessibilityService, cfg, from, bias)
+                    ?: throw IllegalStateException("адрес A не найден")
+                val b = RouteEstimator.geocode(this@OrderAccessibilityService, cfg, to, bias ?: a)
+                    ?: throw IllegalStateException("адрес B не найден")
+                val trip = RouteEstimator.route(this@OrderAccessibilityService, cfg, a, b)
+                val pk = if (bias != null) RouteEstimator.route(this@OrderAccessibilityService, cfg, bias, a) else null
+                val pickMin = if (pk != null) pk.liveSec / 60.0 else Calc.quickMin(2.5, trafficFactor(LocalDateTime.now()))
+                var bank = Geo.bank(b.lat, b.lng)
+                if (bank == Bank.UNKNOWN) bank = Bank.RIGHT
+                val tOffer = Offer(Src.BOLT, from, to, price, false, pk?.let { it.meters / 1000.0 } ?: 2.5, trip.meters / 1000.0, null, null, null, false)
+                testOffer = tOffer
+                legsCache[tOffer.key] = CachedLegs(
+                    Legs(pickMin, trip.liveSec / 60.0, pk?.let { it.meters / 1000.0 } ?: 2.5, trip.meters / 1000.0,
+                        Math.max(0.0, (trip.liveSec - trip.freeSec) / 60.0), true),
+                    bank == Bank.LEFT
+                )
+                lastError = ""
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                lastError = "тест: " + (e.message ?: e.javaClass.simpleName)
+                Toast.makeText(this@OrderAccessibilityService, lastError, Toast.LENGTH_LONG).show()
+                testOffer = null
+            }
+            scheduleScan(0L)
+        }
+    }
+
+    // ------------------------------------------------------------------ история поездок
+
+    private fun trackPhase(src: Src, phase: Phase, now: Long) {
+        if (phase != Phase.NONE) {
+            var a = active
+            if (a == null) {
+                val s = lastShown[src] ?: return
+                if (now - s.ts > 10 * 60_000L) return
+                a = Active(src, s.offer, s.result, now)
+                active = a
+                lastShown.remove(src)
+            } else if (a.src != src) {
+                return
+            }
+            a.noneSince = 0L
+            if (phase == Phase.WAIT && a.tWait == 0L) a.tWait = now
+            if (phase == Phase.TRIP) {
+                if (a.tTrip == 0L) a.tTrip = now
+            }
+        } else {
+            val a = active ?: return
+            if (a.src != src) return
+            if (a.noneSince == 0L) a.noneSince = now
+        }
+    }
+
+    private fun finishRide(a: Active) {
+        active = null
+        if (a.tTrip == 0L) return // заказ отменили, поездки не было
+        val end = a.noneSince
+        val totalMin = (end - a.t0) / 60000.0
+        if (totalMin < 3.0 || totalMin > 240.0) return
+        val hasWait = a.tWait > 0L
+        val pickup = if (hasWait) (a.tWait - a.t0) / 60000.0 else null
+        val wait = if (hasWait) (a.tTrip - a.tWait) / 60000.0 else null
+        val trip = (end - a.tTrip) / 60000.0
+        val move = if (pickup != null) pickup + trip else null
+        val net = a.result.net
+        val perHour = if (net != null) net / (totalMin / 60.0) else null
+        try {
+            HistoryDb.get(this).insert(
+                Ride(
+                    id = 0L, ts = a.t0, src = a.src.name, from = a.offer.from, to = a.offer.to, net = net,
+                    predTotal = a.result.totalExact, predMoveRaw = a.result.rawMoveMin, predWait = a.result.waitMin.toDouble(),
+                    predPerHour = a.result.perHour, actMove = move, actWait = wait, actTotal = totalMin,
+                    actPerHour = perHour, rush = a.result.rush, leftWarn = a.result.leftBankWarn,
+                )
+            )
+            calibAt = 0L
+        } catch (e: Exception) {
+            lastError = "история: " + (e.message ?: "?")
+        }
+    }
+
+    // ------------------------------------------------------------------ отладка
+
+    private fun dump(slot: String, pkg: String, s: Screen) {
+        val now = System.currentTimeMillis()
+        val sorted = s.nodes.sortedWith(compareBy({ it.t }, { it.l }))
+        val body = StringBuilder()
+        for (n in sorted) {
+            body.append(n.l).append(',').append(n.t).append(',').append(n.r).append(',').append(n.b).append("  ").append(n.text.replace('\n', ' ')).append('\n')
+            if (body.length > 7000) break
+        }
+        val h = body.toString().hashCode()
+        if (dumpHash[slot] == h) return
+        val last = dumpAt[slot] ?: 0L
+        if (now - last < 3000L) return
+        dumpHash[slot] = h
+        dumpAt[slot] = now
+        val head = "пакет " + pkg + ", окно " + s.win.joinToString(",") + ", " +
+            String.format(Locale.US, "%tT", java.util.Date(now)) + "\n"
+        Cfg.saveDump(this, slot, head + body.toString())
+    }
+
+    fun status(): String {
+        val sb = StringBuilder()
+        sb.append("Uklon: ").append(if (uklonPkgs.isEmpty()) "не найден (задайте пакет в настройках)" else uklonPkgs.joinToString(", ")).append("\n")
+        sb.append("Пробки: ").append(traffic.note).append("\n")
+        sb.append("Запросов TomTom сегодня: ").append(Cfg.quotaToday(this)).append(" из ").append(RouteEstimator.DAILY_LIMIT).append("\n")
+        sb.append("Режим «домой»: ").append(if (Cfg.homeActive(this)) "включён" else "выключен").append("\n")
+        sb.append("Последний скан: ").append(lastScan.replace("\n", "; ")).append("\n")
+        if (lastError.isNotBlank()) sb.append("Ошибка: ").append(lastError).append("\n")
+        return sb.toString()
     }
 }
