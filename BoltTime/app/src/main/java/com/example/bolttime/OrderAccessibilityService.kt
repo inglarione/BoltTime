@@ -3,6 +3,8 @@ package com.example.bolttime
 import android.accessibilityservice.AccessibilityService
 import android.content.Intent
 import android.graphics.Rect
+import android.media.AudioManager
+import android.media.ToneGenerator
 import android.os.Handler
 import android.os.Looper
 import android.view.accessibility.AccessibilityEvent
@@ -50,8 +52,8 @@ class OrderAccessibilityService : AccessibilityService() {
     private var lastPkgLookup = 0L
     private var lastWatchedSeen = 0L
 
-    private var shownKey: String? = null
-    private var hiddenKey: String? = null
+    private val shownKeys = HashMap<Src, String>()
+    private val hiddenKeys = HashMap<Src, String>()
 
     private val legsCache = HashMap<String, CachedLegs>()
     private val inflight = HashSet<String>()
@@ -61,6 +63,10 @@ class OrderAccessibilityService : AccessibilityService() {
     private var calibWait = 6.0
     private var calibAt = 0L
 
+    private val loggedAt = HashMap<String, Long>()
+    private val soundedKeys = HashSet<String>()
+    @Volatile private var syncing = false
+    private var lastSyncTry = 0L
     private val lastShown = HashMap<Src, Shown>()
     private var active: Active? = null
 
@@ -78,7 +84,7 @@ class OrderAccessibilityService : AccessibilityService() {
     override fun onServiceConnected() {
         super.onServiceConnected()
         instance = this
-        hud = Hud(this, { onPanelTap() }, { onPanelLong() })
+        hud = Hud(this, { src -> onPanelTap(src) }, { onPanelLong() })
         traffic = TrafficMonitor(this, scope) { System.currentTimeMillis() - lastWatchedSeen < 3 * 60_000L }
         traffic.start()
         refreshPackages(true)
@@ -125,9 +131,37 @@ class OrderAccessibilityService : AccessibilityService() {
             if (a.noneSince > 0 && now - a.noneSince > 45_000L) finishRide(a)
             else if (now - a.t0 > 3 * 3600_000L) active = null
         }
+        if (now - lastSyncTry > 20 * 60_000L) maybeSync()
         if (legsCache.size > 150) legsCache.clear()
         if (failedAt.size > 150) failedAt.clear()
         scheduleScan(0L)
+    }
+
+    private fun maybeSync() {
+        if (syncing) return
+        val cfg = Cfg.load(this)
+        if (!Uploader.configured(cfg)) return
+        syncing = true
+        lastSyncTry = System.currentTimeMillis()
+        scope.launch(Dispatchers.IO) {
+            try {
+                Uploader.sync(this@OrderAccessibilityService)
+            } catch (e: Exception) {
+                lastError = "отправка: " + (e.message ?: "?")
+            } finally {
+                syncing = false
+            }
+        }
+    }
+
+    private fun beep() {
+        try {
+            val tg = ToneGenerator(AudioManager.STREAM_MUSIC, 100)
+            tg.startTone(ToneGenerator.TONE_PROP_BEEP2, 700)
+            handler.postDelayed({ try { tg.release() } catch (e: Exception) {} }, 1200L)
+        } catch (e: Exception) {
+            lastError = "звук: " + (e.message ?: "?")
+        }
     }
 
     // ------------------------------------------------------------------ какие приложения слушаем
@@ -249,7 +283,8 @@ class OrderAccessibilityService : AccessibilityService() {
         val now = System.currentTimeMillis()
         if (bolt != null || uklon != null) lastWatchedSeen = now
 
-        var focus: Offer? = null
+        var focusB: Offer? = null
+        var focusU: Offer? = null
         var cards: List<ListCard> = emptyList()
         var uklonWin: IntArray? = null
         val sb = StringBuilder()
@@ -259,7 +294,7 @@ class OrderAccessibilityService : AccessibilityService() {
             val phase = PhaseDetector.bolt(bolt.nodes)
             sb.append("Bolt: ").append(bolt.nodes.size).append(" текстов, ")
                 .append(if (offer != null) "заказ найден" else "заказа нет").append(", этап ").append(phase).append("\n")
-            if (offer != null) focus = offer
+            if (offer != null) focusB = offer
             trackPhase(Src.BOLT, phase, now)
             if (cfg.debug) {
                 val slot = if (offer != null) "bolt_offer" else if (phase != Phase.NONE) "bolt_active_$phase" else "bolt_other"
@@ -270,7 +305,7 @@ class OrderAccessibilityService : AccessibilityService() {
             val detail = UklonParser.parseDetail(uklon.nodes)
             val phase = PhaseDetector.uklon(uklon.nodes)
             if (detail != null) {
-                if (focus == null) focus = detail
+                focusU = detail
             } else if (phase == Phase.NONE) {
                 cards = UklonParser.parseList(uklon.nodes, uklon.win)
                 uklonWin = uklon.win
@@ -287,9 +322,13 @@ class OrderAccessibilityService : AccessibilityService() {
         if (bolt == null && uklon == null) sb.append("ни Bolt, ни Uklon на экране нет\n")
         lastScan = sb.toString().trim()
 
-        if (focus == null && testOffer != null && now < testUntil) focus = testOffer
+        if (focusB == null && testOffer != null && now < testUntil) focusB = testOffer
 
-        render(cfg, focus, cards, uklonWin)
+        val dm = resources.displayMetrics
+        val full = intArrayOf(0, 0, dm.widthPixels, dm.heightPixels)
+        renderPanel(cfg, Src.BOLT, focusB, bolt?.win ?: full)
+        renderPanel(cfg, Src.UKLON, focusU, uklon?.win ?: full)
+        renderChips(cfg, if (focusU == null) cards else emptyList(), uklonWin)
     }
 
     // ------------------------------------------------------------------ расчёт
@@ -392,50 +431,90 @@ class OrderAccessibilityService : AccessibilityService() {
 
     // ------------------------------------------------------------------ показ
 
-    private fun render(cfg: Config, focus: Offer?, cards: List<ListCard>, win: IntArray?) {
-        val scale = cfg.uiScale.toFloat()
-        if (focus != null) {
-            hud.clearChips()
-            val r = evaluate(cfg, focus, true)
-            if (r == null) {
-                hud.showPanel(Level.GREY, "нет данных", listOf("Не удалось прочитать км или время заказа"), scale)
-                shownKey = focus.key
-                return
-            }
-            if (focus !== testOffer) maybeFetchExact(cfg, focus)
-            if (focus !== testOffer) {
-                lastShown[focus.src] = Shown(focus, r, System.currentTimeMillis())
-            }
-            shownKey = focus.key
-            if (hiddenKey == focus.key) {
-                hud.hidePanel()
-                return
-            }
-            hud.showPanel(r.level, Format.headline(r), Format.lines(r, focus, traffic.cityIndex(), Cfg.homeActive(this)), scale)
+    private fun renderPanel(cfg: Config, src: Src, offer: Offer?, win: IntArray) {
+        if (offer == null) {
+            shownKeys.remove(src)
+            hiddenKeys.remove(src)
+            hud.hidePanel(src)
             return
         }
+        val scale = cfg.uiScale.toFloat()
+        val r = evaluate(cfg, offer, true)
+        shownKeys[src] = offer.key
+        if (r == null) {
+            if (hiddenKeys[src] != offer.key) {
+                hud.showPanel(src, Level.GREY, "нет данных", listOf("Не удалось прочитать км или время заказа"), scale, win)
+            }
+            return
+        }
+        if (offer !== testOffer) {
+            logOffer(offer, r, false)
+            maybeFetchExact(cfg, offer)
+            lastShown[offer.src] = Shown(offer, r, System.currentTimeMillis())
+        }
+        if (hiddenKeys[src] == offer.key) {
+            hud.hidePanel(src)
+            return
+        }
+        if (r.level == Level.GREEN && cfg.sound) {
+            if (soundedKeys.size > 300) soundedKeys.clear()
+            if (soundedKeys.add(offer.key)) beep()
+        }
+        val head = Format.headline(r) + (if (r.perHour != null) " · " + r.totalMin + " мин" else "")
+        hud.showPanel(src, r.level, head, Format.lines(r, offer, traffic.cityIndex(), Cfg.homeActive(this)), scale, win)
+    }
 
-        shownKey = null
-        hiddenKey = null
-        hud.hidePanel()
+    /** Записывает каждое увиденное предложение (не чаще раза в 20 минут на одно и то же). */
+    private fun logOffer(o: Offer, r: Result, listed: Boolean) {
+        val now = System.currentTimeMillis()
+        val last = loggedAt[o.key]
+        if (last != null && now - last < 20 * 60_000L) return
+        if (loggedAt.size > 400) loggedAt.clear()
+        loggedAt[o.key] = now
+        try {
+            HistoryDb.get(this).insertOffer(
+                now, o.src.name, o.fromDistrict ?: o.from, o.toDistrict ?: o.to, r.net,
+                if (o.priceGross) o.price else null, r.pickupKm, r.tripKm, r.perHour, r.level.name, r.rush,
+                traffic.cityIndex(), listed, r.leftDrop
+            )
+        } catch (e: Exception) {
+            lastError = "журнал: " + (e.message ?: "?")
+        }
+    }
 
+    private fun renderChips(cfg: Config, cards: List<ListCard>, win: IntArray?) {
         if (cards.isEmpty() || win == null) {
             hud.clearChips()
             return
         }
+        val scale = cfg.uiScale.toFloat()
         val dens = resources.displayMetrics.density
-        val chips = ArrayList<ChipSpec>()
+        val results = ArrayList<Pair<ListCard, Result>>()
         for (c in cards) {
             val r = evaluate(cfg, c.offer, false) ?: continue
-            val top = c.bottom - (30f * scale * dens).toInt()
-            chips.add(ChipSpec(Format.chip(r), r.level, win[2] - (8f * dens).toInt(), top))
+            results.add(Pair(c, r))
+            logOffer(c.offer, r, true)
+        }
+        var best = -1.0
+        for (pr in results) {
+            val ph = pr.second.perHour
+            if (ph != null && pr.second.level != Level.RED && ph > best) best = ph
+        }
+        val chips = ArrayList<ChipSpec>()
+        for (pr in results) {
+            val r = pr.second
+            val ph = r.perHour
+            val star = if (ph != null && ph == best && results.size > 1) "★ " else ""
+            val top = pr.first.bottom - (32f * scale * dens).toInt()
+            chips.add(ChipSpec(star + Format.chip(r), r.level, win[2] - (8f * dens).toInt(), top))
         }
         hud.showChips(chips, scale)
     }
 
-    private fun onPanelTap() {
-        hiddenKey = shownKey
-        hud.hidePanel()
+    private fun onPanelTap(src: Src) {
+        val k = shownKeys[src]
+        if (k != null) hiddenKeys[src] = k
+        hud.hidePanel(src)
     }
 
     private fun onPanelLong() {
@@ -453,7 +532,7 @@ class OrderAccessibilityService : AccessibilityService() {
     fun runTest(from: String, to: String, price: Double) {
         testOffer = Offer(Src.BOLT, from, to, price, false, 2.5, null, null, null, null, false)
         testUntil = System.currentTimeMillis() + 30_000L
-        hiddenKey = null
+        hiddenKeys.remove(Src.BOLT)
         // для теста нужен километраж: берём из TomTom, поэтому сразу считаем точно
         val cfg = Cfg.load(this)
         scope.launch {
@@ -537,6 +616,8 @@ class OrderAccessibilityService : AccessibilityService() {
                 )
             )
             calibAt = 0L
+            lastSyncTry = 0L
+            maybeSync()
         } catch (e: Exception) {
             lastError = "история: " + (e.message ?: "?")
         }

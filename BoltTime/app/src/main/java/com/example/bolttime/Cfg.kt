@@ -23,9 +23,12 @@ data class Config(
     val leftBankWarn: Boolean,
     val probes: Boolean,
     val debug: Boolean,
+    val sound: Boolean,
+    val ghRepo: String,
+    val ghToken: String,
 )
 
-class Field(val key: String, val label: String, val def: String, val numeric: Boolean)
+class Field(val key: String, val label: String, val def: String, val numeric: Boolean, val secret: Boolean = false)
 class BoolField(val key: String, val label: String, val def: Boolean)
 
 object Cfg {
@@ -41,7 +44,9 @@ object Cfg {
         Field("commCash", "Комиссия Uklon, наличные, %", "25", true),
         Field("commCard", "Комиссия Uklon, карта, %", "27", true),
         Field("commExtra", "Добавка комиссии с 1 января 2027, п.п.", "10", true),
-        Field("uiScale", "Размер плашки (1.0 = обычный)", "1.0", true),
+        Field("size", "Размер плашек (1.0 мелко, 1.3 обычно). Ещё можно растянуть двумя пальцами", "1.3", true),
+        Field("ghRepo", "Репозиторий для статистики (владелец/имя)", "inglarione/taxi-data", false),
+        Field("ghToken", "Токен GitHub для отправки статистики (секрет: вставляйте только сюда)", "", false, true),
         Field("uklonPkg", "Пакет Uklon Driver (пусто = найти автоматически)", "", false),
     )
 
@@ -50,6 +55,7 @@ object Cfg {
         BoolField("weekendNoRed", "В выходные не показывать красный", true),
         BoolField("leftBankWarn", "По будням предупреждать о левом береге", true),
         BoolField("probes", "Следить за пробками по городу (раз в 10 минут)", true),
+        BoolField("sound", "Звуковой сигнал, когда заказ зелёный", true),
         BoolField("debug", "Режим отладки (запоминать тексты экранов)", true),
     )
 
@@ -77,13 +83,16 @@ object Cfg {
             commCash = dbl(p, "commCash", 25.0),
             commCard = dbl(p, "commCard", 27.0),
             commExtra = dbl(p, "commExtra", 10.0),
-            uiScale = dbl(p, "uiScale", 1.0).coerceIn(0.6, 2.2),
+            uiScale = dbl(p, "size", 1.3).coerceIn(0.6, 2.5),
             uklonPkg = (p.getString("uklonPkg", "") ?: "").trim(),
             autoCalib = p.getBoolean("autoCalib", true),
             weekendNoRed = p.getBoolean("weekendNoRed", true),
             leftBankWarn = p.getBoolean("leftBankWarn", true),
             probes = p.getBoolean("probes", true),
             debug = p.getBoolean("debug", true),
+            sound = p.getBoolean("sound", true),
+            ghRepo = str(p, "ghRepo", "inglarione/taxi-data"),
+            ghToken = (p.getString("ghToken", "") ?: "").trim(),
         )
     }
 
@@ -117,11 +126,32 @@ object Cfg {
         sp(c).edit().putLong("homeUntil", if (on) System.currentTimeMillis() + 3L * 3600L * 1000L else 0L).apply()
     }
 
-    // ---- положение плашки: отступ от правого и верхнего края в пикселях ----
-    fun hudX(c: Context, def: Int): Int = sp(c).getInt("hudX", def)
-    fun hudY(c: Context, def: Int): Int = sp(c).getInt("hudY", def)
-    fun saveHud(c: Context, x: Int, y: Int) {
-        sp(c).edit().putInt("hudX", x).putInt("hudY", y).apply()
+    // ---- положение и размер плашек: отдельно для Uklon и Bolt ----
+    /** Сохранённое положение (левый верхний угол в пикселях экрана) или null. */
+    fun hudPos(c: Context, tag: String): IntArray? {
+        val p = sp(c)
+        if (!p.contains("hx_$tag")) return null
+        return intArrayOf(p.getInt("hx_$tag", 0), p.getInt("hy_$tag", 0))
+    }
+
+    fun saveHudPos(c: Context, tag: String, x: Int, y: Int) {
+        sp(c).edit().putInt("hx_$tag", x).putInt("hy_$tag", y).apply()
+    }
+
+    fun hudScale(c: Context, tag: String): Float = sp(c).getFloat("hs_$tag", 1f)
+
+    fun saveHudScale(c: Context, tag: String, v: Float) {
+        sp(c).edit().putFloat("hs_$tag", v).apply()
+    }
+
+    // ---- отправка статистики ----
+    fun syncId(c: Context, table: String): Long = sp(c).getLong("sync_$table", 0L)
+    fun setSyncId(c: Context, table: String, v: Long) {
+        sp(c).edit().putLong("sync_$table", v).apply()
+    }
+    fun syncStatus(c: Context): String = sp(c).getString("sync_status", "ещё не отправляли") ?: ""
+    fun setSyncStatus(c: Context, v: String) {
+        sp(c).edit().putString("sync_status", v).apply()
     }
 
     // ---- счётчик запросов к TomTom за сутки ----

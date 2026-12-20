@@ -38,8 +38,23 @@ class HistoryActivity : Activity() {
             textSize = 15f
             setPadding(0, dp(8), 0, dp(8))
         })
+        root.addView(TextView(this).apply {
+            text = "Журнал всех увиденных предложений: " + db.offerCount() + " записей. Он нужен, чтобы найти часы пик, " +
+                "выгодные районы и цену за километр."
+            textSize = 15f
+            setPadding(0, dp(4), 0, dp(8))
+        })
         root.addView(Button(this).apply {
-            text = "Скопировать таблицу (CSV)"
+            text = "Скопировать журнал предложений (для анализа)"
+            setOnClickListener {
+                val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                val csv = db.offersCsv()
+                cm.setPrimaryClip(ClipData.newPlainText("offers", csv))
+                Toast.makeText(this@HistoryActivity, "Скопировано (" + csv.length + " символов). Вставьте в чат", Toast.LENGTH_LONG).show()
+            }
+        })
+        root.addView(Button(this).apply {
+            text = "Скопировать таблицу поездок (CSV)"
             setOnClickListener {
                 val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                 cm.setPrimaryClip(ClipData.newPlainText("rides", db.csv()))

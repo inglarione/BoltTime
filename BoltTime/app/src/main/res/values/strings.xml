@@ -1,4 +1,4 @@
 <resources>
-    <string name="app_name">УклонБолт</string>
+    <string name="app_name">Uklon/Bolt</string>
     <string name="a11y_description">Читает экраны Bolt Driver и Uklon Driver, считает реальное время заказа и доход в час и показывает цветную плашку. Ничего не нажимает и не принимает заказы.</string>
 </resources>

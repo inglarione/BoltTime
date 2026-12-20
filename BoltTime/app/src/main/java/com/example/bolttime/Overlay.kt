@@ -9,6 +9,7 @@ import android.graphics.drawable.GradientDrawable
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
+import android.view.ScaleGestureDetector
 import android.view.ViewConfiguration
 import android.view.WindowManager
 import android.widget.FrameLayout
@@ -18,20 +19,22 @@ import android.widget.TextView
 class ChipSpec(val text: String, val level: Level, val right: Int, val top: Int)
 
 /**
- * Две вещи на экране:
- *  - плашка с подробностями по одному заказу (двигается пальцем, тап скрывает, долгое нажатие = «еду домой»);
+ * Три вещи на экране:
+ *  - плашка Uklon и плашка Bolt, каждая со своими подробностями; двигаются пальцем,
+ *    растягиваются двумя пальцами, тап скрывает, долгое нажатие = «еду домой»;
  *  - маленькие цветные метки рядом с карточками списка Uklon (не ловят нажатия).
  * Тип TYPE_ACCESSIBILITY_OVERLAY не требует разрешения «Поверх других приложений».
  */
-class Hud(private val svc: AccessibilityService, private val onTap: () -> Unit, private val onLong: () -> Unit) {
+class Hud(private val svc: AccessibilityService, private val onTap: (Src) -> Unit, private val onLong: () -> Unit) {
     private val wm = svc.getSystemService(Context.WINDOW_SERVICE) as WindowManager
     private val dm get() = svc.resources.displayMetrics
 
-    private var panel: LinearLayout? = null
-    private var panelLp: WindowManager.LayoutParams? = null
-    private var title: TextView? = null
-    private var body: TextView? = null
+    private class Panel(val src: Src, val box: LinearLayout, val lp: WindowManager.LayoutParams, val title: TextView, val body: TextView) {
+        var base = 1f
+        var user = 1f
+    }
 
+    private val panels = HashMap<Src, Panel>()
     private var chipLayer: FrameLayout? = null
 
     private fun dp(v: Float) = (v * dm.density).toInt()
@@ -45,17 +48,25 @@ class Hud(private val svc: AccessibilityService, private val onTap: () -> Unit, 
 
     private fun textColor(l: Level): Int = if (l == Level.YELLOW) Color.rgb(30, 30, 30) else Color.WHITE
 
-    // ---------------- плашка ----------------
+    private fun tag(src: Src): String = src.name
 
-    private fun ensurePanel(scale: Float) {
-        if (panel != null) return
-        val t = TextView(svc).apply {
-            setTypeface(typeface, Typeface.BOLD)
-        }
+    // ---------------- плашки ----------------
+
+    private fun applySize(p: Panel) {
+        val sc = p.base * p.user
+        p.title.textSize = 26f * sc
+        p.body.textSize = 16f * sc
+        p.box.setPadding(dp(14f * sc), dp(8f * sc), dp(14f * sc), dp(10f * sc))
+    }
+
+    /** win — рамка окна приложения; по ней выбирается место, пока вы плашку не двигали. */
+    private fun ensurePanel(src: Src, win: IntArray?): Panel {
+        val ex = panels[src]
+        if (ex != null) return ex
+        val t = TextView(svc).apply { setTypeface(typeface, Typeface.BOLD) }
         val b = TextView(svc)
         val box = LinearLayout(svc).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(14f * scale), dp(8f * scale), dp(14f * scale), dp(10f * scale))
             addView(t)
             addView(b)
         }
@@ -63,22 +74,36 @@ class Hud(private val svc: AccessibilityService, private val onTap: () -> Unit, 
             WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
             PixelFormat.TRANSLUCENT
-        ).apply {
-            gravity = Gravity.TOP or Gravity.END
-            x = Cfg.hudX(svc, dp(8f))
-            y = Cfg.hudY(svc, dp(70f))
+        ).apply { gravity = Gravity.TOP or Gravity.START }
+        val saved = Cfg.hudPos(svc, tag(src))
+        if (saved != null) {
+            lp.x = saved[0]
+            lp.y = saved[1]
+        } else {
+            val w = win ?: intArrayOf(0, 0, dm.widthPixels, dm.heightPixels)
+            val ww = w[2] - w[0]
+            val wh = w[3] - w[1]
+            if (src == Src.UKLON) {
+                lp.x = w[0] + (ww * 0.03f).toInt()
+                lp.y = w[1] + (wh * 0.50f).toInt()
+            } else {
+                lp.x = w[0] + (ww * 0.45f).toInt()
+                lp.y = w[1] + (wh * 0.38f).toInt()
+            }
         }
-        attachTouch(box, lp)
+        val panel = Panel(src, box, lp, t, b)
+        panel.user = Cfg.hudScale(svc, tag(src))
+        attachTouch(panel)
         wm.addView(box, lp)
-        panel = box
-        panelLp = lp
-        title = t
-        body = b
+        panels[src] = panel
+        return panel
     }
 
-    private fun attachTouch(v: View, lp: WindowManager.LayoutParams) {
+    private fun attachTouch(p: Panel) {
         val slop = ViewConfiguration.get(svc).scaledTouchSlop
         var downX = 0f
         var downY = 0f
@@ -86,43 +111,60 @@ class Hud(private val svc: AccessibilityService, private val onTap: () -> Unit, 
         var startY = 0
         var moved = false
         var longFired = false
+        var scaled = false
         val longRunnable = Runnable {
-            if (!moved) {
+            if (!moved && !scaled) {
                 longFired = true
                 onLong()
             }
         }
-        v.setOnTouchListener { view, ev ->
+        val detector = ScaleGestureDetector(svc, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+            override fun onScale(d: ScaleGestureDetector): Boolean {
+                p.user = Math.max(0.5f, Math.min(3.0f, p.user * d.scaleFactor))
+                applySize(p)
+                return true
+            }
+        })
+        p.box.setOnTouchListener { view, ev ->
+            detector.onTouchEvent(ev)
+            if (detector.isInProgress || ev.pointerCount > 1) {
+                scaled = true
+                view.removeCallbacks(longRunnable)
+            }
             when (ev.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
                     downX = ev.rawX
                     downY = ev.rawY
-                    startX = lp.x
-                    startY = lp.y
+                    startX = p.lp.x
+                    startY = p.lp.y
                     moved = false
                     longFired = false
+                    scaled = false
                     view.postDelayed(longRunnable, ViewConfiguration.getLongPressTimeout().toLong())
                 }
                 MotionEvent.ACTION_MOVE -> {
-                    val dx = ev.rawX - downX
-                    val dy = ev.rawY - downY
-                    if (!moved && (Math.abs(dx) > slop || Math.abs(dy) > slop)) {
-                        moved = true
-                        view.removeCallbacks(longRunnable)
-                    }
-                    if (moved) {
-                        // окно прижато к правому верхнему краю: вправо двигаем — отступ уменьшается
-                        lp.x = Math.max(0, startX - dx.toInt())
-                        lp.y = Math.max(0, startY + dy.toInt())
-                        runCatching { wm.updateViewLayout(view, lp) }
+                    if (!scaled) {
+                        val dx = ev.rawX - downX
+                        val dy = ev.rawY - downY
+                        if (!moved && (Math.abs(dx) > slop || Math.abs(dy) > slop)) {
+                            moved = true
+                            view.removeCallbacks(longRunnable)
+                        }
+                        if (moved) {
+                            p.lp.x = Math.max(0, startX + dx.toInt())
+                            p.lp.y = Math.max(0, startY + dy.toInt())
+                            try { wm.updateViewLayout(view, p.lp) } catch (e: Exception) {}
+                        }
                     }
                 }
                 MotionEvent.ACTION_UP -> {
                     view.removeCallbacks(longRunnable)
-                    if (moved) {
-                        Cfg.saveHud(svc, lp.x, lp.y)
+                    if (scaled) {
+                        Cfg.saveHudScale(svc, tag(p.src), p.user)
+                    } else if (moved) {
+                        Cfg.saveHudPos(svc, tag(p.src), p.lp.x, p.lp.y)
                     } else if (!longFired) {
-                        onTap()
+                        onTap(p.src)
                     }
                 }
                 MotionEvent.ACTION_CANCEL -> view.removeCallbacks(longRunnable)
@@ -131,31 +173,25 @@ class Hud(private val svc: AccessibilityService, private val onTap: () -> Unit, 
         }
     }
 
-    fun showPanel(level: Level, head: String, lines: List<String>, scale: Float) {
-        ensurePanel(scale)
-        val box = panel ?: return
-        val t = title ?: return
-        val b = body ?: return
+    fun showPanel(src: Src, level: Level, head: String, lines: List<String>, base: Float, win: IntArray?) {
+        val p = ensurePanel(src, win)
+        p.base = base
+        applySize(p)
         val tc = textColor(level)
-        t.text = head
-        t.setTextColor(tc)
-        t.textSize = 22f * scale
-        b.text = lines.joinToString("\n")
-        b.setTextColor(tc)
-        b.textSize = 14f * scale
-        b.visibility = if (lines.isEmpty()) View.GONE else View.VISIBLE
-        box.background = GradientDrawable().apply {
+        p.title.text = head
+        p.title.setTextColor(tc)
+        p.body.text = lines.joinToString("\n")
+        p.body.setTextColor(tc)
+        p.body.visibility = if (lines.isEmpty()) View.GONE else View.VISIBLE
+        p.box.background = GradientDrawable().apply {
             cornerRadius = dp(14f).toFloat()
             setColor(color(level))
         }
     }
 
-    fun hidePanel() {
-        panel?.let { runCatching { wm.removeView(it) } }
-        panel = null
-        panelLp = null
-        title = null
-        body = null
+    fun hidePanel(src: Src) {
+        val p = panels.remove(src) ?: return
+        try { wm.removeView(p.box) } catch (e: Exception) {}
     }
 
     // ---------------- метки в списке ----------------
@@ -209,12 +245,13 @@ class Hud(private val svc: AccessibilityService, private val onTap: () -> Unit, 
     }
 
     fun clearChips() {
-        chipLayer?.let { runCatching { wm.removeView(it) } }
+        chipLayer?.let { try { wm.removeView(it) } catch (e: Exception) {} }
         chipLayer = null
     }
 
     fun hideAll() {
-        hidePanel()
+        hidePanel(Src.BOLT)
+        hidePanel(Src.UKLON)
         clearChips()
     }
 }

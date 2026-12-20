@@ -49,12 +49,12 @@ class MainActivity : Activity() {
                 setOnClickListener { onClick() }
             }.also { root.addView(it) }
 
-        label("УклонБолт", 26f, true)
+        label("Uklon/Bolt", 26f, true)
         status = label("")
 
         label("Включение (один раз)", 18f, true)
         button("1. Разрешить геолокацию (выберите «Всегда»)") { requestLocation() }
-        button("2. Включить службу доступности «УклонБолт»") {
+        button("2. Включить службу доступности «Uklon/Bolt»") {
             startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
         }
 
@@ -63,7 +63,9 @@ class MainActivity : Activity() {
             label(f.label, 13f)
             val e = EditText(this).apply {
                 setText(Cfg.rawString(this@MainActivity, f.key, f.def))
-                inputType = if (f.numeric) InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL else InputType.TYPE_CLASS_TEXT
+                inputType = if (f.numeric) InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL
+                    else if (f.secret) InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+                    else InputType.TYPE_CLASS_TEXT
                 hint = f.def
             }
             root.addView(e)
@@ -107,6 +109,21 @@ class MainActivity : Activity() {
         }
 
         label("История и статистика", 18f, true)
+        button("Отправить статистику на GitHub сейчас") {
+            save()
+            Toast.makeText(this, "Отправляю…", Toast.LENGTH_SHORT).show()
+            Thread {
+                val msg = try {
+                    Uploader.sync(this)
+                } catch (e: Exception) {
+                    "ошибка: " + (e.message ?: "?")
+                }
+                runOnUiThread {
+                    Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+                    refresh()
+                }
+            }.start()
+        }
         button("Открыть историю заказов") { startActivity(Intent(this, HistoryActivity::class.java)) }
 
         label("Калибровка (если что-то не читается)", 18f, true)
@@ -154,6 +171,7 @@ class MainActivity : Activity() {
         sb.append("Геолокация: ").append(if (fine) "✅" else "❌").append("\n")
         sb.append("Геолокация «всегда»: ").append(if (bg) "✅" else "❌").append("\n")
         sb.append("Служба доступности: ").append(if (svc != null) "✅ работает" else "❌ выключена").append("\n")
+        sb.append("Статистика на GitHub: ").append(Cfg.syncStatus(this)).append("\n")
         if (svc != null) sb.append(svc.status())
         status.text = sb.toString()
     }

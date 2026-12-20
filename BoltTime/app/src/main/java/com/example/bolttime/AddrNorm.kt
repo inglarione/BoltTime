@@ -14,6 +14,20 @@ object AddrNorm {
         RegexOption.IGNORE_CASE
     )
 
+    private val parenAny = Regex("""\s*\([^)]*\)?""")
+    private val houseTail = Regex("""[,\s]+\d[\p{L}\d/\-]*.*$""")
+    private val houseHead = Regex("""^\d[\p{L}\d/\-]*,?\s*""")
+
+    /** Для статистики: адрес без номера дома и подъезда (остаётся только улица или название места). */
+    fun coarse(raw: String): String {
+        var s = raw.replace('\n', ' ').trim()
+        s = parenAny.replace(s, "")
+        s = entrance.replace(s, "")
+        s = houseHead.replace(s, "")
+        s = houseTail.replace(s, "")
+        return s.trim().trim(',').trim()
+    }
+
     fun clean(raw: String): String {
         var s = raw.replace('\n', ' ').trim()
         s = entrance.replace(s, "")

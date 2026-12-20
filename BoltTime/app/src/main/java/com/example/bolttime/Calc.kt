@@ -75,7 +75,7 @@ object Calc {
         val level: Level = if (perHour == null) {
             Level.GREY
         } else if (weekend && p.weekendNoRed) {
-            if (perHour >= p.greenFrom) Level.GREEN else Level.GREY
+            if (perHour >= p.greenFrom) Level.GREEN else if (perHour >= p.redBelow) Level.YELLOW else Level.GREY
         } else if (warn) {
             Level.RED
         } else if (perHour < p.redBelow) {
