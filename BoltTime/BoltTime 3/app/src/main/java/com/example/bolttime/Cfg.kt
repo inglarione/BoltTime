@@ -1,0 +1,162 @@
+package com.example.bolttime
+
+import android.content.Context
+import android.content.SharedPreferences
+import java.time.LocalDate
+
+data class Config(
+    val apiKey: String,
+    val city: String,
+    val region: String,
+    val redBelow: Double,
+    val greenFrom: Double,
+    val waitMin: Double,
+    val overheadMin: Double,
+    val manualCalib: Double,
+    val commCash: Double,
+    val commCard: Double,
+    val commExtra: Double,
+    val uiScale: Double,
+    val uklonPkg: String,
+    val autoCalib: Boolean,
+    val weekendNoRed: Boolean,
+    val leftBankWarn: Boolean,
+    val probes: Boolean,
+    val debug: Boolean,
+)
+
+class Field(val key: String, val label: String, val def: String, val numeric: Boolean)
+class BoolField(val key: String, val label: String, val def: Boolean)
+
+object Cfg {
+    val FIELDS: List<Field> = listOf(
+        Field("apiKey", "Ключ TomTom", "", false),
+        Field("city", "Город (добавляется к адресам)", "Київ", false),
+        Field("region", "Код страны, 2 буквы", "UA", false),
+        Field("red", "Красный, если доход в час ниже (₴)", "500", true),
+        Field("green", "Зелёный, если доход в час от (₴)", "600", true),
+        Field("wait", "Ожидание пассажира, мин", "6", true),
+        Field("overhead", "Запас на посадку и завершение, мин", "2", true),
+        Field("calibManual", "Ручная поправка времени дороги (если автоподстройка выключена)", "1.0", true),
+        Field("commCash", "Комиссия Uklon, наличные, %", "25", true),
+        Field("commCard", "Комиссия Uklon, карта, %", "27", true),
+        Field("commExtra", "Добавка комиссии с 1 января 2027, п.п.", "10", true),
+        Field("uiScale", "Размер плашки (1.0 = обычный)", "1.0", true),
+        Field("uklonPkg", "Пакет Uklon Driver (пусто = найти автоматически)", "", false),
+    )
+
+    val BOOLS: List<BoolField> = listOf(
+        BoolField("autoCalib", "Подстраивать время и ожидание по моей истории", true),
+        BoolField("weekendNoRed", "В выходные не показывать красный", true),
+        BoolField("leftBankWarn", "По будням предупреждать о левом береге", true),
+        BoolField("probes", "Следить за пробками по городу (раз в 10 минут)", true),
+        BoolField("debug", "Режим отладки (запоминать тексты экранов)", true),
+    )
+
+    private fun sp(c: Context): SharedPreferences = c.getSharedPreferences("cfg", Context.MODE_PRIVATE)
+
+    private fun str(p: SharedPreferences, k: String, def: String): String {
+        val v = p.getString(k, null)
+        return if (v == null || v.isBlank()) def else v.trim()
+    }
+
+    private fun dbl(p: SharedPreferences, k: String, def: Double): Double =
+        (p.getString(k, "") ?: "").trim().replace(',', '.').toDoubleOrNull() ?: def
+
+    fun load(c: Context): Config {
+        val p = sp(c)
+        return Config(
+            apiKey = (p.getString("apiKey", "") ?: "").trim(),
+            city = str(p, "city", "Київ"),
+            region = (p.getString("region", "UA") ?: "UA").trim().uppercase(),
+            redBelow = dbl(p, "red", 500.0),
+            greenFrom = dbl(p, "green", 600.0),
+            waitMin = dbl(p, "wait", 6.0),
+            overheadMin = dbl(p, "overhead", 2.0),
+            manualCalib = dbl(p, "calibManual", 1.0),
+            commCash = dbl(p, "commCash", 25.0),
+            commCard = dbl(p, "commCard", 27.0),
+            commExtra = dbl(p, "commExtra", 10.0),
+            uiScale = dbl(p, "uiScale", 1.0).coerceIn(0.6, 2.2),
+            uklonPkg = (p.getString("uklonPkg", "") ?: "").trim(),
+            autoCalib = p.getBoolean("autoCalib", true),
+            weekendNoRed = p.getBoolean("weekendNoRed", true),
+            leftBankWarn = p.getBoolean("leftBankWarn", true),
+            probes = p.getBoolean("probes", true),
+            debug = p.getBoolean("debug", true),
+        )
+    }
+
+    fun rawString(c: Context, key: String, def: String): String = sp(c).getString(key, def) ?: def
+    fun rawBool(c: Context, key: String, def: Boolean): Boolean = sp(c).getBoolean(key, def)
+
+    fun save(c: Context, strings: Map<String, String>, bools: Map<String, Boolean>) {
+        val e = sp(c).edit()
+        for ((k, v) in strings) e.putString(k, v.trim())
+        for ((k, v) in bools) e.putBoolean(k, v)
+        e.apply()
+    }
+
+    fun params(cfg: Config, calib: Double, wait: Double): Params = Params(
+        waitMin = wait,
+        overheadMin = cfg.overheadMin,
+        calib = calib,
+        redBelow = cfg.redBelow,
+        greenFrom = cfg.greenFrom,
+        commCash = cfg.commCash,
+        commCard = cfg.commCard,
+        commExtra = cfg.commExtra,
+        weekendNoRed = cfg.weekendNoRed,
+        leftBankWarn = cfg.leftBankWarn,
+    )
+
+    // ---- режим «еду домой» (левый берег разрешён), включается на 3 часа ----
+    fun homeActive(c: Context): Boolean = System.currentTimeMillis() < sp(c).getLong("homeUntil", 0L)
+
+    fun setHome(c: Context, on: Boolean) {
+        sp(c).edit().putLong("homeUntil", if (on) System.currentTimeMillis() + 3L * 3600L * 1000L else 0L).apply()
+    }
+
+    // ---- положение плашки: отступ от правого и верхнего края в пикселях ----
+    fun hudX(c: Context, def: Int): Int = sp(c).getInt("hudX", def)
+    fun hudY(c: Context, def: Int): Int = sp(c).getInt("hudY", def)
+    fun saveHud(c: Context, x: Int, y: Int) {
+        sp(c).edit().putInt("hudX", x).putInt("hudY", y).apply()
+    }
+
+    // ---- счётчик запросов к TomTom за сутки ----
+    fun quotaToday(c: Context): Int {
+        val p = sp(c)
+        return if (p.getString("q_day", "") == LocalDate.now().toString()) p.getInt("q_cnt", 0) else 0
+    }
+
+    fun quotaAdd(c: Context, n: Int) {
+        val p = sp(c)
+        val today = LocalDate.now().toString()
+        val cur = if (p.getString("q_day", "") == today) p.getInt("q_cnt", 0) else 0
+        p.edit().putString("q_day", today).putInt("q_cnt", cur + n).apply()
+    }
+
+    // ---- дампы экрана для отладки ----
+    fun saveDump(c: Context, slot: String, text: String) {
+        sp(c).edit().putString("dump_$slot", text).apply()
+    }
+
+    fun allDumps(c: Context): String {
+        val p = sp(c)
+        val keys = p.all.keys.filter { it.startsWith("dump_") }.sorted()
+        val sb = StringBuilder()
+        for (k in keys) {
+            sb.append("##### ").append(k.removePrefix("dump_")).append("\n")
+            sb.append(p.getString(k, "")).append("\n\n")
+        }
+        return sb.toString()
+    }
+
+    fun clearDumps(c: Context) {
+        val p = sp(c)
+        val e = p.edit()
+        for (k in p.all.keys.toList()) if (k.startsWith("dump_")) e.remove(k)
+        e.apply()
+    }
+}
