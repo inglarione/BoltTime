@@ -11,8 +11,8 @@ android {
         applicationId = "com.example.bolttime"
         minSdk = 26
         targetSdk = 34
-        versionCode = 7
-        versionName = "2.6"
+        versionCode = 14
+        versionName = "2.13"
     }
 
     compileOptions {

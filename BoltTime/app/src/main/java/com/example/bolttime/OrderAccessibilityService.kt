@@ -27,6 +27,7 @@ class OrderAccessibilityService : AccessibilityService() {
 
     companion object {
         const val BOLT_PKG = "ee.mtakso.driver"
+        const val WAZE_PKG = "com.waze"
 
         @Volatile
         var instance: OrderAccessibilityService? = null
@@ -39,7 +40,14 @@ class OrderAccessibilityService : AccessibilityService() {
         var tWait = 0L
         var tTrip = 0L
         var noneSince = 0L
+        var wazePick: Double? = null
+        var wazeTrip: Double? = null
+        var paid: Double? = null
     }
+
+    private var lastWazeEta: WazeParser.Eta? = null
+    private var lastWazeAt = 0L
+    private var lastGpsBadAt = 0L
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private val handler = Handler(Looper.getMainLooper())
@@ -47,6 +55,7 @@ class OrderAccessibilityService : AccessibilityService() {
     private lateinit var traffic: TrafficMonitor
 
     private var scanPending = false
+    private var lastScrollAt = 0L
     private var watched: Set<String> = setOf(BOLT_PKG)
     private var uklonPkgs: Set<String> = emptySet()
     private var lastPkgLookup = 0L
@@ -194,6 +203,7 @@ class OrderAccessibilityService : AccessibilityService() {
         val found = findUklon(cfg)
         val all = LinkedHashSet<String>()
         all.add(BOLT_PKG)
+        all.add(WAZE_PKG)
         all.addAll(found)
         if (all != watched || force) {
             watched = all
@@ -217,6 +227,13 @@ class OrderAccessibilityService : AccessibilityService() {
         val pkg = event.packageName?.toString()
         if (pkg != null && pkg == packageName) return
         if (pkg != null && pkg !in watched && event.eventType != AccessibilityEvent.TYPE_WINDOWS_CHANGED) return
+        if (event.eventType == AccessibilityEvent.TYPE_VIEW_SCROLLED) {
+            // пока список едет, метки были бы на старых местах: прячем и покажем, когда остановится
+            lastScrollAt = System.currentTimeMillis()
+            hud.clearChips()
+            scheduleScan(450L)
+            return
+        }
         scheduleScan(250L)
     }
 
@@ -265,6 +282,12 @@ class OrderAccessibilityService : AccessibilityService() {
         for (w in wins) {
             val root = w.root ?: continue
             val pkg = root.packageName?.toString() ?: continue
+            if (pkg == WAZE_PKG) {
+                w.getBoundsInScreen(rect)
+                val wz = Screen(collect(root), intArrayOf(rect.left, rect.top, rect.right, rect.bottom))
+                noteWaze(wz, cfg)
+                continue
+            }
             if (pkg != BOLT_PKG && pkg !in uklonPkgs) continue
             w.getBoundsInScreen(rect)
             val s = Screen(collect(root), intArrayOf(rect.left, rect.top, rect.right, rect.bottom))
@@ -281,7 +304,10 @@ class OrderAccessibilityService : AccessibilityService() {
         }
 
         val now = System.currentTimeMillis()
-        if (bolt != null || uklon != null) lastWatchedSeen = now
+        if (bolt != null || uklon != null) {
+            lastWatchedSeen = now
+            Cfg.shiftStart(this, now)
+        }
 
         var focusB: Offer? = null
         var focusU: Offer? = null
@@ -296,6 +322,13 @@ class OrderAccessibilityService : AccessibilityService() {
                 .append(if (offer != null) "заказ найден" else "заказа нет").append(", этап ").append(phase).append("\n")
             if (offer != null) focusB = offer
             trackPhase(Src.BOLT, phase, now)
+            EarningsParser.bolt(bolt.nodes)?.let { noteEarning(Src.BOLT, it, null, now) }
+            // В Bolt включён «домой» -> и у нас режим «домой»: заказы на левый берег не помечаются.
+            if (BoltFlags.home(bolt.nodes)) Cfg.extendHome(this, 20 * 60_000L)
+            if (BoltFlags.gpsBad(bolt.nodes) && now - lastGpsBadAt > 5 * 60_000L) {
+                try { HistoryDb.get(this).insertEarning(now, "GPS_BAD", 0.0, null) } catch (e: Exception) {}
+            }
+            if (BoltFlags.gpsBad(bolt.nodes)) lastGpsBadAt = now
             if (cfg.debug) {
                 val slot = if (offer != null) "bolt_offer" else if (phase != Phase.NONE) "bolt_active_$phase" else "bolt_other"
                 dump(slot, "ee.mtakso.driver", bolt)
@@ -313,6 +346,8 @@ class OrderAccessibilityService : AccessibilityService() {
             sb.append("Uklon: ").append(uklon.nodes.size).append(" текстов, ")
                 .append(if (detail != null) "заказ найден" else "карточек: " + cards.size).append(", этап ").append(phase).append("\n")
             trackPhase(Src.UKLON, phase, now)
+            PaidParser.uklon(uklon.nodes)?.let { p -> active?.let { if (it.src == Src.UKLON) it.paid = p } }
+            EarningsParser.uklon(uklon.nodes, uklon.win)?.let { noteEarning(Src.UKLON, it, EarningsParser.uklonPromo(uklon.nodes), now) }
             if (cfg.debug) {
                 val slot = if (detail != null) "uklon_detail" else if (phase != Phase.NONE) "uklon_active_$phase"
                 else if (cards.isNotEmpty()) "uklon_list" else "uklon_other"
@@ -329,6 +364,48 @@ class OrderAccessibilityService : AccessibilityService() {
         renderPanel(cfg, Src.BOLT, focusB, bolt?.win ?: full)
         renderPanel(cfg, Src.UKLON, focusU, uklon?.win ?: full)
         renderChips(cfg, if (focusU == null) cards else emptyList(), uklonWin)
+    }
+
+    /**
+     * Время Waze до точки. Сравнивается с километрами заказа, поэтому чужой маршрут или сбой GPS (РЭБ: Waze
+     * показывает ерунду) не попадёт в статистику. Время поездки всё равно меряется по кнопкам Uklon/Bolt, без GPS.
+     */
+    private fun noteWaze(s: Screen, cfg: Config) {
+        val eta = WazeParser.eta(s.nodes, s.win)
+        if (cfg.debug) dump("waze", WAZE_PKG, s)
+        if (eta == null) return
+        val now = System.currentTimeMillis()
+        lastWazeEta = eta
+        lastWazeAt = now
+        val a = active ?: return
+        val km = eta.km ?: return
+        fun near(target: Double?): Boolean =
+            target != null && target > 0.3 && km >= target * 0.7 - 0.5 && km <= target * 1.4 + 0.5
+        if (a.tWait == 0L && a.tTrip == 0L && a.wazePick == null && now - a.t0 < 3 * 60_000L && near(a.offer.pickupKm)) {
+            a.wazePick = eta.min
+        }
+        // Маршрут к месту назначения обычно ставят во время ожидания или в первые минуты поездки.
+        val tripStage = a.tWait > 0L || a.tTrip > 0L
+        val early = a.tTrip == 0L || now - a.tTrip < 3 * 60_000L
+        if (tripStage && early && near(a.offer.tripKm)) {
+            if (a.tTrip == 0L || a.wazeTrip == null) a.wazeTrip = eta.min
+        }
+    }
+
+    private val lastEarning = HashMap<Src, Double>()
+    private val lastEarningAt = HashMap<Src, Long>()
+
+    /** Записывает заработок за день, только когда число изменилось (или раз в час, чтобы было видно, что смена идёт). */
+    private fun noteEarning(src: Src, amount: Double, promo: Int?, now: Long) {
+        val prev = lastEarning[src]
+        val changed = prev == null || Math.abs(prev - amount) >= 0.01
+        val stale = now - (lastEarningAt[src] ?: 0L) > 3600_000L
+        if (!changed && !stale) return
+        lastEarning[src] = amount
+        lastEarningAt[src] = now
+        Cfg.shiftStart(this, now)
+        Cfg.saveEarning(this, src.name, amount)
+        try { HistoryDb.get(this).insertEarning(now, src.name, amount, promo) } catch (e: Exception) {}
     }
 
     // ------------------------------------------------------------------ расчёт
@@ -349,7 +426,7 @@ class OrderAccessibilityService : AccessibilityService() {
         return Pair(calibCalib, calibWait)
     }
 
-    private fun trafficFactor(ldt: LocalDateTime): Double = traffic.cityIndex() ?: Calc.defaultTraffic(ldt)
+    private fun trafficFactor(ldt: LocalDateTime): Double = traffic.speedAdj() ?: Calc.defaultTraffic(ldt)
 
     private fun textLeft(o: Offer): Boolean =
         Geo.bankByText(o.toDistrict) == Bank.LEFT || Geo.bankByText(o.to) == Bank.LEFT
@@ -380,7 +457,7 @@ class OrderAccessibilityService : AccessibilityService() {
         }
         val failed = failedAt[key]
         if (failed != null && System.currentTimeMillis() - failed < 60_000L) return
-        if (!RouteEstimator.quotaOk(this, 5)) {
+        if (!RouteEstimator.quotaOk(this, 4)) {
             lastError = "лимит запросов TomTom на сегодня исчерпан: считаю по километрам"
             return
         }
@@ -395,42 +472,29 @@ class OrderAccessibilityService : AccessibilityService() {
                     ?: throw IllegalStateException("адрес назначения не найден: " + o.to)
                 val trip = RouteEstimator.route(this@OrderAccessibilityService, cfg, a, b)
                 // Километры, которые написаны в приложениях, точнее наших: берём их за основу.
-                // Если TomTom нашёл не те места (длина маршрута сильно не совпадает с километрами
-                // приложения), его время не используем и считаем по километрам.
+                // TomTom нужен только для пробок. Если он нашёл не те места (длина маршрута сильно
+                // не совпадает с километрами приложения), его время не используем.
                 val tomKm = trip.meters / 1000.0
                 val appTrip = o.tripKm
                 val trusted = appTrip == null || (appTrip > 0.2 && tomKm / appTrip >= 0.85 && tomKm / appTrip <= 1.2)
                 val tripKm = appTrip ?: tomKm
+                val pickKm = o.pickupKm ?: 2.5
                 val f = trafficFactor(LocalDateTime.now())
-                // 21.12: раньше время всегда считалось по средней скорости города, и TomTom мог только
-                // ухудшить его, но не ускорить: ночью и на пустых трассах прогноз выходил вдвое дольше.
-                // Теперь, если TomTom нашёл правильный маршрут, берём его живое время (с пробками),
-                // пересчитанное на километры приложения.
-                val tripMin = if (trusted && tomKm > 0.2) trip.liveSec / 60.0 * (tripKm / tomKm) else Calc.quickMin(tripKm, f)
-                val tripFree = if (trusted && tomKm > 0.2) trip.freeSec / 60.0 * (tripKm / tomKm) else Calc.quickMin(tripKm, 1.0)
-                // Подача: маршрут TomTom от того места, где машина сейчас (GPS), до точки подачи, как у Waze.
-                var pickKm = o.pickupKm ?: 2.5
-                var pickMin = Calc.quickMin(pickKm, f)
-                var pickFree = Calc.quickMin(pickKm, 1.0)
-                if (bias != null && RouteEstimator.quotaOk(this@OrderAccessibilityService, 1)) {
-                    try {
-                        val pk = RouteEstimator.route(this@OrderAccessibilityService, cfg, bias, a)
-                        val pkKm = pk.meters / 1000.0
-                        val appPick = o.pickupKm
-                        // если TomTom нашёл другую точку подачи (длина совсем не та), его не берём
-                        if (appPick == null || pkKm <= appPick * 2.0 + 1.5) {
-                            pickMin = pk.liveSec / 60.0
-                            pickFree = pk.freeSec / 60.0
-                            if (appPick == null) pickKm = pkKm
-                        }
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (e: Exception) {
-                        // подачу считаем по километрам, поездка всё равно точная
-                    }
+                // Если TomTom нашёл те же места (длина маршрута совпала с километрами приложения), берём его
+                // время с пробками: оно считается по живым данным, как в Waze. Иначе считаем по километрам
+                // с поправкой, которую мы каждые 10 минут проверяем по реальным маршрутам.
+                val legs: Legs
+                if (trusted && tomKm > 0.1) {
+                    val k = tripKm / tomKm
+                    val tripMin = trip.liveSec / 60.0 * k
+                    val tripDelay = (trip.liveSec - trip.freeSec) / 60.0 * k
+                    val pickMin = Calc.quickMin(pickKm, f)
+                    legs = Legs(pickMin, tripMin, pickKm, tripKm, Math.max(0.0, tripDelay), true)
+                } else {
+                    val tripMin = Calc.quickMin(tripKm, f)
+                    val pickMin = Calc.quickMin(pickKm, f)
+                    legs = Legs(pickMin, tripMin, pickKm, tripKm, 0.0, false)
                 }
-                val delay = Math.max(0.0, tripMin - tripFree) + Math.max(0.0, pickMin - pickFree)
-                val legs = Legs(pickMin, tripMin, pickKm, tripKm, delay, trusted)
                 var bank = if (trusted) Geo.bank(b.lat, b.lng) else Bank.UNKNOWN
                 if (bank == Bank.UNKNOWN) bank = if (textLeft(o)) Bank.LEFT else Bank.RIGHT
                 legsCache[key] = CachedLegs(legs, bank == Bank.LEFT)
@@ -479,7 +543,13 @@ class OrderAccessibilityService : AccessibilityService() {
             if (soundedKeys.add(offer.key)) beep()
         }
         val head = Format.headline(r) + (if (r.perHour != null) " · " + r.totalMin + " мин" else "")
-        hud.showPanel(src, r.level, head, Format.lines(r, offer, traffic.cityIndex(), Cfg.homeActive(this)), scale, win)
+        val lines = ArrayList(Format.lines(r, offer, traffic.cityIndex(), Cfg.homeActive(this)))
+        Hints.needLine(r, offer.price, cfg.greenFrom)?.let { lines.add(it) }
+        val ldt = LocalDateTime.now()
+        Hints.minutesToRush(ldt)?.let { lines.add("⏰ через " + it + " мин час пик: лучше короткие заказы по правому берегу") }
+        val nowMs = System.currentTimeMillis()
+        Hints.shiftLine(Cfg.shiftStart(this, nowMs), nowMs, Cfg.earnedToday(this))?.let { lines.add(it) }
+        hud.showPanel(src, r.level, head, lines, scale, win)
     }
 
     /** Записывает каждое увиденное предложение (не чаще раза в 20 минут на одно и то же). */
@@ -503,6 +573,11 @@ class OrderAccessibilityService : AccessibilityService() {
     private fun renderChips(cfg: Config, cards: List<ListCard>, win: IntArray?) {
         if (cards.isEmpty() || win == null) {
             hud.clearChips()
+            return
+        }
+        if (System.currentTimeMillis() - lastScrollAt < 400L) {
+            hud.clearChips()
+            scheduleScan(450L)
             return
         }
         val scale = cfg.uiScale.toFloat()
@@ -631,6 +706,8 @@ class OrderAccessibilityService : AccessibilityService() {
                     predTotal = a.result.totalExact, predMoveRaw = a.result.rawMoveMin, predWait = a.result.waitMin.toDouble(),
                     predPerHour = a.result.perHour, actMove = move, actWait = wait, actTotal = totalMin,
                     actPerHour = perHour, rush = a.result.rush, leftWarn = a.result.leftBankWarn,
+                    wazePick = a.wazePick, wazeTrip = a.wazeTrip, paid = a.paid,
+                    fromD = a.offer.fromDistrict, toD = a.offer.toDistrict,
                 )
             )
             calibAt = 0L
@@ -667,6 +744,11 @@ class OrderAccessibilityService : AccessibilityService() {
         sb.append("Uklon: ").append(if (uklonPkgs.isEmpty()) "не найден (задайте пакет в настройках)" else uklonPkgs.joinToString(", ")).append("\n")
         sb.append("Пробки: ").append(traffic.note).append("\n")
         sb.append("Запросов TomTom сегодня: ").append(Cfg.quotaToday(this)).append(" из ").append(RouteEstimator.DAILY_LIMIT).append("\n")
+        val we = lastWazeEta
+        sb.append("Waze: ").append(if (we == null) "время пока не прочитано" else
+            String.format(Locale.US, "%.0f мин, %s км (%d с назад)", we.min, we.km?.toString() ?: "?", (System.currentTimeMillis() - lastWazeAt) / 1000)).append("\n")
+        val nowMs = System.currentTimeMillis()
+        sb.append("Смена: ").append(Hints.shiftLine(Cfg.shiftStart(this, nowMs), nowMs, Cfg.earnedToday(this)) ?: "заработок ещё не прочитан").append("\n")
         sb.append("Режим «домой»: ").append(if (Cfg.homeActive(this)) "включён" else "выключен").append("\n")
         sb.append("Последний скан: ").append(lastScan.replace("\n", "; ")).append("\n")
         if (lastError.isNotBlank()) sb.append("Ошибка: ").append(lastError).append("\n")

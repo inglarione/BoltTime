@@ -83,13 +83,17 @@ object Uploader {
         val rMax = db.maxId("rides")
         val oDays = db.dirtyDays("offers", Cfg.syncId(ctx, "offers"))
         val rDays = db.dirtyDays("rides", Cfg.syncId(ctx, "rides"))
-        if (oDays.isEmpty() && rDays.isEmpty()) return "всё уже отправлено"
+        val eMax = db.maxId("earnings")
+        val eDays = db.dirtyDays("earnings", Cfg.syncId(ctx, "earnings"))
+        if (oDays.isEmpty() && rDays.isEmpty() && eDays.isEmpty()) return "всё уже отправлено"
         val fmt = SimpleDateFormat("yyyy-MM-dd", Locale.US)
         val status: String = try {
             for (d in oDays) put(cfg, "offers/" + fmt.format(Date(d)) + ".csv", db.offersCsv(d, db.nextDay(d), true))
             for (d in rDays) put(cfg, "rides/" + fmt.format(Date(d)) + ".csv", db.ridesCsv(d, db.nextDay(d), true))
             Cfg.setSyncId(ctx, "offers", oMax)
+            for (d in eDays) put(cfg, "earnings/" + fmt.format(Date(d)) + ".csv", db.earningsCsv(d, db.nextDay(d)))
             Cfg.setSyncId(ctx, "rides", rMax)
+            Cfg.setSyncId(ctx, "earnings", eMax)
             "отправлено " + String.format(Locale.US, "%tF %<tR", Date())
         } catch (e: Exception) {
             "ошибка: " + (e.message ?: e.javaClass.simpleName)

@@ -96,4 +96,9 @@ data class Ride(
     val actPerHour: Double?,
     val rush: Boolean,
     val leftWarn: Boolean,
+    val wazePick: Double? = null,
+    val wazeTrip: Double? = null,
+    val paid: Double? = null,
+    val fromD: String? = null,
+    val toD: String? = null,
 )

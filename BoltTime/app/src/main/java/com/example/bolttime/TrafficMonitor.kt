@@ -20,6 +20,7 @@ class TrafficMonitor(
     private val userActive: () -> Boolean,
 ) {
     @Volatile var index: Double? = null
+    @Volatile var adj: Double? = null
     @Volatile var updatedAt: Long = 0L
     @Volatile var note: String = "ещё не измерялось"
 
@@ -36,7 +37,18 @@ class TrafficMonitor(
         Probe("Выдубичи - Майдан", Coord(50.4122, 30.5614), Coord(50.4501, 30.5234)),
         Probe("Голосеевская - Лыбидская", Coord(50.3943, 30.5330), Coord(50.4264, 30.5217)),
         Probe("Лукьяновская - Майдан", Coord(50.4627, 30.4817), Coord(50.4501, 30.5234)),
+        Probe("Оболонь - Теремки", Coord(50.5013, 30.4981), Coord(50.3835, 30.4560)),
+        Probe("Сырец - Выдубичи", Coord(50.4763, 30.4311), Coord(50.4122, 30.5614)),
     )
+
+    /**
+     * Поправка к модели времени: во сколько раз реальное время (как его считает TomTom с пробками, похоже на Waze)
+     * отличается от нашей формулы «км / средняя скорость». Рано утром она меньше 1, в час пик больше.
+     */
+    fun speedAdj(): Double? {
+        val a = adj ?: return null
+        return if (System.currentTimeMillis() - updatedAt < 25 * 60_000L) a else null
+    }
 
     /** Индекс пробок, если он свежий (не старше 25 минут). */
     fun cityIndex(): Double? {
@@ -75,14 +87,13 @@ class TrafficMonitor(
             return
         }
         val ratios = ArrayList<Double>()
+        val adjs = ArrayList<Double>()
         for (p in probes) {
             try {
                 val leg = RouteEstimator.route(ctx, cfg, p.a, p.b)
-                // Сравниваем живое время TomTom с нашей базовой моделью по тем же километрам:
-                // ночью выходит меньше 1 (едем быстрее модели), в пробки больше 1.
+                if (leg.freeSec > 0) ratios.add(leg.liveSec.toDouble() / leg.freeSec.toDouble())
                 val km = leg.meters / 1000.0
-                val base = Calc.quickMin(km, 1.0)
-                if (km > 0.5 && base > 0.0) ratios.add(leg.liveSec / 60.0 / base)
+                if (km > 1.0) adjs.add(leg.liveSec / 60.0 / Calc.quickMin(km, 1.0))
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -91,9 +102,12 @@ class TrafficMonitor(
         }
         if (ratios.size >= 3) {
             val m = Stats.median(ratios) ?: return
-            index = if (m < 0.5) 0.5 else if (m > 3.0) 3.0 else m
+            index = if (m < 1.0) 1.0 else if (m > 3.0) 3.0 else m
+            val ma = Stats.median(adjs)
+            if (ma != null) adj = if (ma < 0.5) 0.5 else if (ma > 3.0) 3.0 else ma
             updatedAt = System.currentTimeMillis()
-            note = "маршрутов " + ratios.size + ", медиана ×" + String.format(Locale.US, "%.2f", index)
+            note = "маршрутов " + ratios.size + ", пробки ×" + String.format(Locale.US, "%.2f", index) +
+                ", поправка времени ×" + String.format(Locale.US, "%.2f", adj ?: 1.0)
         }
     }
 }

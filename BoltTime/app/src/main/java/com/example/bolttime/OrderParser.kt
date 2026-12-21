@@ -2,14 +2,18 @@ package com.example.bolttime
 
 /** Общие приёмы разбора текста с экрана. Без Android. */
 object Parse {
-    val moneyRe = Regex("""(\d+(?:[.,]\d{1,2})?)\s*(?:₴|грн|UAH)""", RegexOption.IGNORE_CASE)
+    /** Число с пробелом-разделителем тысяч: «1 490», «1\u00A0490», «12 000,50». */
+    private const val AMT = """(?:\d{1,3}(?:[ \u00A0\u202F\u2009]\d{3})+(?:[.,]\d{1,2})?|\d+(?:[.,]\d{1,2})?)"""
+    val moneyRe = Regex("(" + AMT + ")\\s*(?:₴|грн|UAH)", RegexOption.IGNORE_CASE)
+    /** «1 490,50» -> 1490.5 */
+    fun num(s: String): Double? = s.replace(Regex("[\\s\u00A0\u202F\u2009]"), "").replace(',', '.').toDoubleOrNull()
     val perKmRe = Regex("""(\d+(?:[.,]\d+)?)\s*(?:₴|грн)\s*/\s*(?:km|км)""", RegexOption.IGNORE_CASE)
     val kmLineRe = Regex("""^\s*(\d+(?:[.,]\d+)?)\s*(?:км|km)\s*$""", RegexOption.IGNORE_CASE)
     val minKmLineRe = Regex("""(\d+)\s*(?:мин|хв|min)\.?\s*[•·|,\-]*\s*(\d+(?:[.,]\d+)?)\s*(?:km|км)""", RegexOption.IGNORE_CASE)
     val minOnlyRe = Regex("""^\s*(\d+)\s*(?:мин|хв|min)\.?\s*$""", RegexOption.IGNORE_CASE)
     val kmBulletRe = Regex("""^\s*[•·|]?\s*(\d+(?:[.,]\d+)?)\s*(?:km|км)\s*$""", RegexOption.IGNORE_CASE)
-    val numRe = Regex("""^\d+(?:[.,]\d+)?$""")
-    val priceOnlyRe = Regex("""^\s*\d+(?:[.,]\d{1,2})?\s*(?:₴|грн)\s*$""", RegexOption.IGNORE_CASE)
+    val numRe = Regex("^(?:" + AMT + "|\\d+(?:[.,]\\d+)?)$")
+    val priceOnlyRe = Regex("^\\s*" + AMT + "\\s*(?:₴|грн)\\s*$", RegexOption.IGNORE_CASE)
 
     private val kmAny = Regex("""\d\s*(?:km|км)(?![\p{L}])""", RegexOption.IGNORE_CASE)
     private val minAny = Regex("""\d\s*(?:мин|хв|min)(?![\p{L}])""", RegexOption.IGNORE_CASE)
@@ -66,7 +70,7 @@ object Parse {
                 val before = t.substring(0, m.range.first).trimEnd()
                 val after = t.substring(m.range.last + 1).trimStart()
                 if (before.endsWith("+") || after.startsWith("/")) continue
-                val v = m.groupValues[1].replace(',', '.').toDoubleOrNull() ?: continue
+                val v = num(m.groupValues[1]) ?: continue
                 return PriceHit(n, v)
             }
         }
@@ -174,7 +178,8 @@ class ListCard(val offer: Offer, val top: Int, val bottom: Int, val rowCy: Int, 
 
 /** Uklon Driver: подробности одного заказа и список «Ефір». */
 object UklonParser {
-    private val acceptRe = Regex("""^\s*(прийняти|принять)""", RegexOption.IGNORE_CASE)
+    /** «Прийняти» — обычный заказ, «Автоприйняття» / «Обов'язкове замовлення» — заказ, пришедший по фильтрам. */
+    private val acceptRe = Regex("""^\s*(прийняти|принять|автоприйнят|автопринят|обов.язкове замовлення|обязательный заказ)""", RegexOption.IGNORE_CASE)
     private val listMarkRe = Regex("""^\s*(на зараз|на час|ефір)""", RegexOption.IGNORE_CASE)
     private val districtRe = Regex("""^\s*(.+?)\s*→\s*(.+?)\s*$""")
     private val appMinRe = Regex("""(\d+)\s*хв\s+на\s+подачу""", RegexOption.IGNORE_CASE)
@@ -300,7 +305,7 @@ object UklonParser {
                 src = Src.UKLON,
                 from = a1?.text?.trim() ?: "?",
                 to = a2?.text?.trim() ?: "?",
-                price = p.text.let { t -> Parse.moneyRe.find(t)?.groupValues?.get(1)?.replace(',', '.')?.toDoubleOrNull() },
+                price = p.text.let { t -> Parse.moneyRe.find(t)?.groupValues?.get(1)?.let { Parse.num(it) } },
                 priceGross = true,
                 pickupKm = kms[0].second,
                 tripKm = kms[1].second,
@@ -325,7 +330,7 @@ object PhaseDetector {
 
     fun uklon(nodes: List<Node>): Phase {
         val all = nodes.joinToString("\n") { it.text }.lowercase()
-        if (all.contains("прийняти")) return Phase.NONE
+        if (all.contains("прийняти") || all.contains("автоприйнят") || all.contains("обов'язкове замовлення")) return Phase.NONE
         if (all.contains("завершити") || all.contains("закінчити поїздку")) return Phase.TRIP
         if (all.contains("почати поїздку")) return Phase.WAIT
         if (all.contains("на місці") && (all.contains("зв'язатися") || all.contains("зв’язатися") || all.contains("дії"))) return Phase.TO_PICKUP
@@ -349,5 +354,78 @@ object PhaseDetector {
             return m.groupValues[1].toInt() * 60 + m.groupValues[2].toInt()
         }
         return null
+    }
+}
+
+/** Заработок за сегодня с главных экранов: Bolt «303,18 ₴ / Сегодня», Uklon «932 ₴» вверху рядом с глазом. */
+/** Служебные надписи Bolt: включён «домой» (поиск заказов по маршруту), неточный GPS (РЭБ). */
+object BoltFlags {
+    private val homeRe = Regex("""(поиск заказов по маршруту|пошук замовлень за маршрутом|^\s*дом:|^\s*додому:|^\s*дім:)""", RegexOption.IGNORE_CASE)
+    private val gpsRe = Regex("""(сигнал gps неточн|сигнал gps неточн|gps signal)""", RegexOption.IGNORE_CASE)
+    fun home(nodes: List<Node>): Boolean = nodes.any { homeRe.containsMatchIn(it.text) }
+    fun gpsBad(nodes: List<Node>): Boolean = nodes.any { gpsRe.containsMatchIn(it.text) }
+}
+
+object EarningsParser {
+    private val todayRe = Regex("""^\s*(сегодня|сьогодні|today)\s*$""", RegexOption.IGNORE_CASE)
+    private val uklonMainRe = Regex("""^\s*(онлайн|офлайн|online|offline)\s*$""", RegexOption.IGNORE_CASE)
+    private val uklonMain2Re = Regex("""(ланцюг замовлень|фільтри|замовлення)""", RegexOption.IGNORE_CASE)
+    private val promoRe = Regex("""(\d{1,2})\s*%\s*комісі""", RegexOption.IGNORE_CASE)
+
+    fun bolt(src: List<Node>): Double? {
+        val nodes = Parse.mergeUnits(src)
+        val label = nodes.firstOrNull { todayRe.matches(it.text) } ?: return null
+        val money = nodes.filter {
+            Parse.priceOnlyRe.matches(it.text) && it.b <= label.t + label.h / 2 &&
+                label.t - it.b <= label.h * 2 && Math.abs(it.cx - label.cx) <= maxOf(it.w, label.w)
+        }.maxByOrNull { it.b } ?: return null
+        return Parse.moneyRe.find(money.text)?.groupValues?.get(1)?.let { Parse.num(it) }
+    }
+
+    /** win = [l, t, r, b] окна Uklon. Только главный экран (с кнопкой «Онлайн/Офлайн»). */
+    fun uklon(src: List<Node>, win: IntArray): Double? {
+        val nodes = Parse.mergeUnits(src)
+        if (nodes.none { uklonMainRe.matches(it.text) }) return null
+        if (nodes.none { uklonMain2Re.containsMatchIn(it.text) }) return null
+        val topLimit = win[1] + (win[3] - win[1]) * 0.15
+        val money = nodes.filter { Parse.priceOnlyRe.matches(it.text) && it.t < topLimit }.minByOrNull { it.t } ?: return null
+        return Parse.moneyRe.find(money.text)?.groupValues?.get(1)?.let { Parse.num(it) }
+    }
+
+    /** Акционная комиссия Uklon с баннера («15% комісія на замовлення»), только для записи в статистику. */
+    fun uklonPromo(src: List<Node>): Int? {
+        for (n in src) { val m = promoRe.find(n.text) ?: continue; return m.groupValues[1].toIntOrNull() }
+        return null
+    }
+}
+
+/** Waze: нижняя строка «Прибытие: 9:03 | 25 мин | 8.1 км». Читаем только нижнюю часть окна, чтобы не путать с «40 м» подсказки и «км/ч». */
+object WazeParser {
+    private val hmRe = Regex("""(\d+)\s*(?:ч|год|h)\.?\s*(\d+)\s*(?:мин|хв|min)""", RegexOption.IGNORE_CASE)
+    private val minRe = Regex("""(?<![\d:])(\d{1,3})\s*(?:мин|хв|min)(?![\p{L}])""", RegexOption.IGNORE_CASE)
+    private val kmRe = Regex("""(\d+(?:[.,]\d+)?)\s*(?:км|km)(?!\s*/)(?![\p{L}])""", RegexOption.IGNORE_CASE)
+
+    class Eta(val min: Double, val km: Double?)
+
+    fun eta(nodes: List<Node>, win: IntArray): Eta? {
+        val bottom = win[1] + (win[3] - win[1]) * 0.75
+        val txt = nodes.filter { it.t >= bottom }.sortedWith(compareBy({ it.t }, { it.l })).joinToString(" | ") { it.text }
+        if (txt.isBlank()) return null
+        val hm = hmRe.find(txt)
+        val min: Double = if (hm != null) hm.groupValues[1].toDouble() * 60 + hm.groupValues[2].toDouble()
+        else minRe.find(txt)?.groupValues?.get(1)?.toDoubleOrNull() ?: return null
+        val km = kmRe.find(txt)?.groupValues?.get(1)?.let { Parse.num(it) }
+        return Eta(min, km)
+    }
+}
+
+/** Экран после поездки Uklon: «Оплата через застосунок 343 ₴» / «Оплата готівкою». */
+object PaidParser {
+    private val payRe = Regex("""^\s*оплата\s+(через застосунок|готівкою|карткою|через приложение|наличными)""", RegexOption.IGNORE_CASE)
+    fun uklon(src: List<Node>): Double? {
+        val nodes = Parse.mergeUnits(src)
+        val label = nodes.firstOrNull { payRe.containsMatchIn(it.text) } ?: return null
+        val m = nodes.filter { it.t >= label.t && it.t - label.b < label.h * 6 && Parse.priceOnlyRe.matches(it.text) }.minByOrNull { it.t } ?: return null
+        return Parse.moneyRe.find(m.text)?.groupValues?.get(1)?.let { Parse.num(it) }
     }
 }

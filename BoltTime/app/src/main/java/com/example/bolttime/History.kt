@@ -8,7 +8,7 @@ import android.database.sqlite.SQLiteOpenHelper
 import java.util.Locale
 
 /** История заказов: прогноз и фактическое время. */
-class HistoryDb private constructor(ctx: Context) : SQLiteOpenHelper(ctx, "history.db", null, 2) {
+class HistoryDb private constructor(ctx: Context) : SQLiteOpenHelper(ctx, "history.db", null, 4) {
 
     companion object {
         @Volatile
@@ -38,6 +38,41 @@ class HistoryDb private constructor(ctx: Context) : SQLiteOpenHelper(ctx, "histo
                 "act_move REAL, act_wait REAL, act_total REAL, act_per_hour REAL, rush INTEGER, left_warn INTEGER)"
         )
         createOffers(db)
+        createEarnings(db)
+        addWaze(db)
+    }
+
+    private fun addWaze(db: SQLiteDatabase) {
+        for (col in listOf("waze_pick", "waze_trip", "paid", "from_d", "to_d")) {
+            try { db.execSQL("ALTER TABLE rides ADD COLUMN $col " + (if (col.endsWith("_d")) "TEXT" else "REAL")) } catch (e: Exception) {}
+        }
+    }
+
+    private fun createEarnings(db: SQLiteDatabase) {
+        db.execSQL("CREATE TABLE IF NOT EXISTS earnings (id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER, src TEXT, amount REAL, promo INTEGER)")
+    }
+
+    /** Заработок за сегодня, как его показывает само приложение такси. */
+    fun insertEarning(ts: Long, src: String, amount: Double, promo: Int?) {
+        val v = ContentValues()
+        v.put("ts", ts); v.put("src", src); v.put("amount", amount)
+        if (promo != null) v.put("promo", promo)
+        writableDatabase.insert("earnings", null, v)
+    }
+
+    fun earningsCsv(from: Long, to: Long): String {
+        val sb = StringBuilder("ts,src,amount,promo_comm\n")
+        val c = readableDatabase.rawQuery("SELECT ts, src, amount, promo FROM earnings WHERE ts >= ? AND ts < ? ORDER BY ts",
+            arrayOf(from.toString(), to.toString()))
+        val f = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US)
+        try {
+            while (c.moveToNext()) {
+                sb.append(f.format(java.util.Date(c.getLong(0)))).append(',').append(c.getString(1)).append(',')
+                    .append(String.format(Locale.US, "%.2f", c.getDouble(2))).append(',')
+                    .append(if (c.isNull(3)) "" else c.getInt(3).toString()).append('\n')
+            }
+        } finally { c.close() }
+        return sb.toString()
     }
 
     private fun createOffers(db: SQLiteDatabase) {
@@ -51,6 +86,8 @@ class HistoryDb private constructor(ctx: Context) : SQLiteOpenHelper(ctx, "histo
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
         if (oldVersion < 2) createOffers(db)
+        if (oldVersion < 3) createEarnings(db)
+        if (oldVersion < 4) addWaze(db)
     }
 
     /** Журнал всех увиденных предложений (не только принятых): для анализа часов пик, цен за км и районов. */
@@ -173,6 +210,11 @@ class HistoryDb private constructor(ctx: Context) : SQLiteOpenHelper(ctx, "histo
         if (r.actPerHour != null) v.put("act_per_hour", r.actPerHour)
         v.put("rush", if (r.rush) 1 else 0)
         v.put("left_warn", if (r.leftWarn) 1 else 0)
+        if (r.wazePick != null) v.put("waze_pick", r.wazePick)
+        if (r.wazeTrip != null) v.put("waze_trip", r.wazeTrip)
+        if (r.paid != null) v.put("paid", r.paid)
+        if (r.fromD != null) v.put("from_d", r.fromD)
+        if (r.toD != null) v.put("to_d", r.toD)
         writableDatabase.insert("rides", null, v)
     }
 
@@ -204,6 +246,11 @@ class HistoryDb private constructor(ctx: Context) : SQLiteOpenHelper(ctx, "histo
                         actPerHour = dbl(c, "act_per_hour"),
                         rush = c.getInt(c.getColumnIndexOrThrow("rush")) == 1,
                         leftWarn = c.getInt(c.getColumnIndexOrThrow("left_warn")) == 1,
+                        wazePick = dbl(c, "waze_pick"),
+                        wazeTrip = dbl(c, "waze_trip"),
+                        paid = dbl(c, "paid"),
+                        fromD = c.getString(c.getColumnIndexOrThrow("from_d")),
+                        toD = c.getString(c.getColumnIndexOrThrow("to_d")),
                     )
                 )
             }
@@ -220,7 +267,7 @@ class HistoryDb private constructor(ctx: Context) : SQLiteOpenHelper(ctx, "histo
     fun csv(): String = ridesCsv(0L, Long.MAX_VALUE, false)
 
     fun ridesCsv(from: Long, to: Long, anon: Boolean): String {
-        val sb = StringBuilder("ts,src,net,pred_total,pred_move_raw,pred_wait,pred_per_hour,act_move,act_wait,act_total,act_per_hour,rush,left_warn,from,to\n")
+        val sb = StringBuilder("ts,src,net,pred_total,pred_move_raw,pred_wait,pred_per_hour,act_move,act_wait,act_total,act_per_hour,rush,left_warn,from,to,waze_pick,waze_trip,paid,from_d,to_d,end\n")
         fun place(v: String): String = (if (anon) AddrNorm.coarse(v) else v).replace('"', '\'')
         for (r in recent(5000).filter { it.ts >= from && it.ts < to }.reversed()) {
             fun d(v: Double?): String = if (v == null) "" else String.format(Locale.US, "%.1f", v)
@@ -230,7 +277,10 @@ class HistoryDb private constructor(ctx: Context) : SQLiteOpenHelper(ctx, "histo
                 .append(d(r.predPerHour)).append(',').append(d(r.actMove)).append(',').append(d(r.actWait)).append(',')
                 .append(d(r.actTotal)).append(',').append(d(r.actPerHour)).append(',')
                 .append(if (r.rush) 1 else 0).append(',').append(if (r.leftWarn) 1 else 0).append(',')
-                .append('"').append(place(r.from)).append("\",\"").append(place(r.to)).append("\"\n")
+                .append('"').append(place(r.from)).append("\",\"").append(place(r.to)).append("\",")
+                .append(d(r.wazePick)).append(',').append(d(r.wazeTrip)).append(',').append(d(r.paid)).append(',')
+                .append('"').append((r.fromD ?: "").replace('"', '\'')).append("\",\"").append((r.toD ?: "").replace('"', '\'')).append("\",")
+                .append(if (r.actTotal != null) java.text.SimpleDateFormat("HH:mm", Locale.US).format(java.util.Date(r.ts + (r.actTotal * 60000).toLong())) else "").append('\n')
         }
         return sb.toString()
     }

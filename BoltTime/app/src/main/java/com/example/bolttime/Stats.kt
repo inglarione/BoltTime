@@ -20,7 +20,7 @@ object Stats {
         }
         if (ratios.size < 8) return 1.0
         val m = median(ratios) ?: return 1.0
-        return if (m < 0.6) 0.6 else if (m > 1.8) 1.8 else m
+        return if (m < 0.8) 0.8 else if (m > 1.8) 1.8 else m
     }
 
     /** Реальное ожидание пассажира, мин. Нужно минимум 8 замеров. */

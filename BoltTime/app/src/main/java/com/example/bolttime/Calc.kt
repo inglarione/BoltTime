@@ -20,23 +20,16 @@ object Calc {
         return (m >= 450 && m < 600) || (m >= 960 && m < 1200)
     }
 
-    /** Ночь и раннее утро: 22:00-7:00, дороги пустые. */
-    fun isNight(d: LocalDateTime): Boolean = d.hour < 7 || d.hour >= 22
-
-    /**
-     * Запасная поправка, пока нет замера TomTom (первые минуты после запуска или без интернета).
-     * 1.0 = базовая скорость по городу днём без пробок; ночью едем заметно быстрее (21.12: 2.8 км подачи
-     * в 6 утра заняли 3 минуты, а модель с множителем не ниже 1.0 давала 6).
-     */
+    /** Грубая поправка на пробки, пока нет данных от зондов. */
     fun defaultTraffic(d: LocalDateTime): Double = when {
-        isNight(d) -> 0.75
+        d.hour < 7 || d.hour >= 22 -> 0.8
         isWeekend(d) -> 0.95
-        isRush(d) -> 1.6
-        else -> 1.15
+        isRush(d) -> 1.9
+        else -> 1.25
     }
 
     /** Средняя скорость по городу без пробок, км/ч: короткие поездки медленнее. */
-    fun freeSpeedKmh(km: Double): Double = 24.0 + 14.0 * (1.0 - Math.exp(-km / 5.0))
+    fun freeSpeedKmh(km: Double): Double = 26.0 + 26.0 * (1.0 - Math.exp(-km / 6.0))
 
     fun quickMin(km: Double, factor: Double): Double = km / freeSpeedKmh(km) * 60.0 * factor
 
@@ -44,10 +37,10 @@ object Calc {
     fun quickLegs(o: Offer, factor: Double): Legs? {
         val trip = o.tripKm ?: return null
         val pick = o.pickupKm ?: 2.5
-        val f = if (factor < 0.5) 0.5 else factor
+        val f = if (factor < 0.4) 0.4 else factor
         val pm = quickMin(pick, f)
         val tm = quickMin(trip, f)
-        val delay = Math.max(0.0, pm + tm - quickMin(pick, 1.0) - quickMin(trip, 1.0))
+        val delay = pm + tm - quickMin(pick, 1.0) - quickMin(trip, 1.0)
         return Legs(pm, tm, pick, trip, delay, false)
     }
 
@@ -126,6 +119,44 @@ object Calc {
 }
 
 /** Текст для плашки. */
+/** Подсказки на плашке: нужная цена, смена, скорый час пик. Без Android, чтобы проверять тестами. */
+object Hints {
+    /** Сколько должен стоить заказ (в тех же деньгах, что показывает приложение), чтобы выйти на target ₴/ч. */
+    fun needPrice(r: Result, target: Double): Double? {
+        if (r.totalExact <= 0.0 || target <= 0.0) return null
+        val net = target * r.totalExact / 60.0
+        val k = 1.0 - r.commissionPct / 100.0
+        if (k <= 0.05) return null
+        return Math.ceil(net / k / 10.0) * 10.0
+    }
+
+    fun needLine(r: Result, offerPrice: Double?, target: Double): String? {
+        if (r.level == Level.GREEN) return null
+        val need = needPrice(r, target) ?: return null
+        val now = if (offerPrice != null) " (сейчас " + Math.round(offerPrice) + ")" else ""
+        return "🎯 для " + Math.round(target) + " ₴/ч нужно от " + Math.round(need) + " ₴" + now
+    }
+
+    /** Минут до начала часа пик (будни, 7:30 и 16:00), если осталось 0..25 минут. */
+    fun minutesToRush(d: LocalDateTime): Int? {
+        if (Calc.isWeekend(d) || Calc.isRush(d)) return null
+        val m = d.hour * 60 + d.minute
+        for (start in intArrayOf(7 * 60 + 30, 16 * 60)) {
+            val left = start - m
+            if (left in 1..25) return left
+        }
+        return null
+    }
+
+    fun shiftLine(startMs: Long, nowMs: Long, earned: Double): String? {
+        val min = (nowMs - startMs) / 60000.0
+        if (min < 20 || earned <= 0.0) return null
+        val h = (min / 60).toInt()
+        val mm = (min % 60).toInt()
+        return "📊 смена " + h + " ч " + mm + " мин · " + Math.round(earned) + " ₴ · " + Math.round(earned / (min / 60.0)) + " ₴/ч"
+    }
+}
+
 object Format {
     private fun km(v: Double): String = String.format(Locale.US, "%.1f", v)
 

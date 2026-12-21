@@ -59,6 +59,33 @@ object Cfg {
         BoolField("debug", "Режим отладки (запоминать тексты экранов)", true),
     )
 
+    /** Смена: начало (первое появление Uklon/Bolt за сегодня после 4:00) и последний заработок по приложениям. */
+    private fun shiftDay(ms: Long): String {
+        val d = java.util.Calendar.getInstance()
+        d.timeInMillis = ms - 4L * 3600_000L
+        return String.format(java.util.Locale.US, "%tF", d)
+    }
+
+    fun shiftStart(c: Context, now: Long): Long {
+        val p = sp(c)
+        val day = shiftDay(now)
+        if (p.getString("shift_day", "") != day) {
+            p.edit().putString("shift_day", day).putLong("shift_start", now)
+                .remove("earn_BOLT").remove("earn_UKLON").apply()
+            return now
+        }
+        return p.getLong("shift_start", now)
+    }
+
+    fun saveEarning(c: Context, src: String, v: Double) {
+        sp(c).edit().putFloat("earn_$src", v.toFloat()).apply()
+    }
+
+    fun earnedToday(c: Context): Double {
+        val p = sp(c)
+        return p.getFloat("earn_BOLT", 0f).toDouble() + p.getFloat("earn_UKLON", 0f).toDouble()
+    }
+
     private fun sp(c: Context): SharedPreferences = c.getSharedPreferences("cfg", Context.MODE_PRIVATE)
 
     private fun str(p: SharedPreferences, k: String, def: String): String {
@@ -120,6 +147,12 @@ object Cfg {
     )
 
     // ---- режим «еду домой» (левый берег разрешён), включается на 3 часа ----
+    /** Продлевает режим «домой» минимум до now+ms (если он уже длиннее, ничего не меняет). */
+    fun extendHome(c: Context, ms: Long) {
+        val until = System.currentTimeMillis() + ms
+        if (sp(c).getLong("homeUntil", 0L) < until) sp(c).edit().putLong("homeUntil", until).apply()
+    }
+
     fun homeActive(c: Context): Boolean = System.currentTimeMillis() < sp(c).getLong("homeUntil", 0L)
 
     fun setHome(c: Context, on: Boolean) {
