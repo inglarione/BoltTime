@@ -380,7 +380,7 @@ class OrderAccessibilityService : AccessibilityService() {
         }
         val failed = failedAt[key]
         if (failed != null && System.currentTimeMillis() - failed < 60_000L) return
-        if (!RouteEstimator.quotaOk(this, 4)) {
+        if (!RouteEstimator.quotaOk(this, 5)) {
             lastError = "лимит запросов TomTom на сегодня исчерпан: считаю по километрам"
             return
         }
@@ -395,22 +395,42 @@ class OrderAccessibilityService : AccessibilityService() {
                     ?: throw IllegalStateException("адрес назначения не найден: " + o.to)
                 val trip = RouteEstimator.route(this@OrderAccessibilityService, cfg, a, b)
                 // Километры, которые написаны в приложениях, точнее наших: берём их за основу.
-                // TomTom нужен только для пробок. Если он нашёл не те места (длина маршрута сильно
-                // не совпадает с километрами приложения), его время не используем.
+                // Если TomTom нашёл не те места (длина маршрута сильно не совпадает с километрами
+                // приложения), его время не используем и считаем по километрам.
                 val tomKm = trip.meters / 1000.0
                 val appTrip = o.tripKm
                 val trusted = appTrip == null || (appTrip > 0.2 && tomKm / appTrip >= 0.85 && tomKm / appTrip <= 1.2)
                 val tripKm = appTrip ?: tomKm
-                val pickKm = o.pickupKm ?: 2.5
                 val f = trafficFactor(LocalDateTime.now())
-                // Одна и та же модель времени для списка и для карточки: время считается от километров
-                // приложения, а TomTom лишь уточняет, насколько пробки на этом маршруте хуже, чем в среднем.
-                val ratio = if (trusted && trip.freeSec > 0) trip.liveSec.toDouble() / trip.freeSec.toDouble() else 1.0
-                val factor = Math.max(1.0, if (trusted) Math.max(f, ratio) else f)
-                val tripMin = Calc.quickMin(tripKm, factor)
-                val pickMin = Calc.quickMin(pickKm, factor)
-                val delay = tripMin + pickMin - Calc.quickMin(tripKm, 1.0) - Calc.quickMin(pickKm, 1.0)
-                val legs = Legs(pickMin, tripMin, pickKm, tripKm, Math.max(0.0, delay), trusted)
+                // 21.12: раньше время всегда считалось по средней скорости города, и TomTom мог только
+                // ухудшить его, но не ускорить: ночью и на пустых трассах прогноз выходил вдвое дольше.
+                // Теперь, если TomTom нашёл правильный маршрут, берём его живое время (с пробками),
+                // пересчитанное на километры приложения.
+                val tripMin = if (trusted && tomKm > 0.2) trip.liveSec / 60.0 * (tripKm / tomKm) else Calc.quickMin(tripKm, f)
+                val tripFree = if (trusted && tomKm > 0.2) trip.freeSec / 60.0 * (tripKm / tomKm) else Calc.quickMin(tripKm, 1.0)
+                // Подача: маршрут TomTom от того места, где машина сейчас (GPS), до точки подачи, как у Waze.
+                var pickKm = o.pickupKm ?: 2.5
+                var pickMin = Calc.quickMin(pickKm, f)
+                var pickFree = Calc.quickMin(pickKm, 1.0)
+                if (bias != null && RouteEstimator.quotaOk(this@OrderAccessibilityService, 1)) {
+                    try {
+                        val pk = RouteEstimator.route(this@OrderAccessibilityService, cfg, bias, a)
+                        val pkKm = pk.meters / 1000.0
+                        val appPick = o.pickupKm
+                        // если TomTom нашёл другую точку подачи (длина совсем не та), его не берём
+                        if (appPick == null || pkKm <= appPick * 2.0 + 1.5) {
+                            pickMin = pk.liveSec / 60.0
+                            pickFree = pk.freeSec / 60.0
+                            if (appPick == null) pickKm = pkKm
+                        }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        // подачу считаем по километрам, поездка всё равно точная
+                    }
+                }
+                val delay = Math.max(0.0, tripMin - tripFree) + Math.max(0.0, pickMin - pickFree)
+                val legs = Legs(pickMin, tripMin, pickKm, tripKm, delay, trusted)
                 var bank = if (trusted) Geo.bank(b.lat, b.lng) else Bank.UNKNOWN
                 if (bank == Bank.UNKNOWN) bank = if (textLeft(o)) Bank.LEFT else Bank.RIGHT
                 legsCache[key] = CachedLegs(legs, bank == Bank.LEFT)
