@@ -78,7 +78,11 @@ class TrafficMonitor(
         for (p in probes) {
             try {
                 val leg = RouteEstimator.route(ctx, cfg, p.a, p.b)
-                if (leg.freeSec > 0) ratios.add(leg.liveSec.toDouble() / leg.freeSec.toDouble())
+                // Сравниваем живое время TomTom с нашей базовой моделью по тем же километрам:
+                // ночью выходит меньше 1 (едем быстрее модели), в пробки больше 1.
+                val km = leg.meters / 1000.0
+                val base = Calc.quickMin(km, 1.0)
+                if (km > 0.5 && base > 0.0) ratios.add(leg.liveSec / 60.0 / base)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -87,7 +91,7 @@ class TrafficMonitor(
         }
         if (ratios.size >= 3) {
             val m = Stats.median(ratios) ?: return
-            index = if (m < 1.0) 1.0 else if (m > 3.0) 3.0 else m
+            index = if (m < 0.5) 0.5 else if (m > 3.0) 3.0 else m
             updatedAt = System.currentTimeMillis()
             note = "маршрутов " + ratios.size + ", медиана ×" + String.format(Locale.US, "%.2f", index)
         }
