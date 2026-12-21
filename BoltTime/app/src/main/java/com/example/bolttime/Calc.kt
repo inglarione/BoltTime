@@ -20,11 +20,19 @@ object Calc {
         return (m >= 450 && m < 600) || (m >= 960 && m < 1200)
     }
 
-    /** Грубая поправка на пробки, пока нет данных от зондов. */
+    /** Ночь и раннее утро: 22:00-7:00, дороги пустые. */
+    fun isNight(d: LocalDateTime): Boolean = d.hour < 7 || d.hour >= 22
+
+    /**
+     * Запасная поправка, пока нет замера TomTom (первые минуты после запуска или без интернета).
+     * 1.0 = базовая скорость по городу днём без пробок; ночью едем заметно быстрее (21.12: 2.8 км подачи
+     * в 6 утра заняли 3 минуты, а модель с множителем не ниже 1.0 давала 6).
+     */
     fun defaultTraffic(d: LocalDateTime): Double = when {
-        isWeekend(d) -> 1.05
+        isNight(d) -> 0.75
+        isWeekend(d) -> 0.95
         isRush(d) -> 1.6
-        else -> 1.2
+        else -> 1.15
     }
 
     /** Средняя скорость по городу без пробок, км/ч: короткие поездки медленнее. */
@@ -36,10 +44,10 @@ object Calc {
     fun quickLegs(o: Offer, factor: Double): Legs? {
         val trip = o.tripKm ?: return null
         val pick = o.pickupKm ?: 2.5
-        val f = if (factor < 1.0) 1.0 else factor
+        val f = if (factor < 0.5) 0.5 else factor
         val pm = quickMin(pick, f)
         val tm = quickMin(trip, f)
-        val delay = pm + tm - quickMin(pick, 1.0) - quickMin(trip, 1.0)
+        val delay = Math.max(0.0, pm + tm - quickMin(pick, 1.0) - quickMin(trip, 1.0))
         return Legs(pm, tm, pick, trip, delay, false)
     }
 
