@@ -85,6 +85,8 @@ object Parse {
         return null
     }
 
+    fun isJunk(s: String): Boolean = junkRe.containsMatchIn(s)
+
     fun isAddressLike(raw: String): Boolean {
         val s = raw.trim()
         if (s.length < 6 || s.length > 140) return false
@@ -112,7 +114,7 @@ object Parse {
         }
         for (n in nodes) {
             val t = n.text.lowercase()
-            if (t.contains("по карте") || t.contains("карткою") || t.contains("картка")) return false
+            if (t.contains("по карте") || t.contains("картк") || t.contains("на карту") || t.contains("картой")) return false
         }
         return null
     }
@@ -295,6 +297,7 @@ object UklonParser {
                     if (n.t < a.b - 4 || n.t - a.b > a.h * 1.3) continue
                     val t = n.text.trim()
                     if (t.any { it.isDigit() } || !t.any { it.isLetter() }) continue
+                    if (Parse.isJunk(t)) continue
                     return t
                 }
                 return null

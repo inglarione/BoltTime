@@ -428,6 +428,13 @@ class OrderAccessibilityService : AccessibilityService() {
 
     private fun trafficFactor(ldt: LocalDateTime): Double = traffic.speedAdj() ?: Calc.defaultTraffic(ldt)
 
+    /** Берег по названию сектора назначения Uklon: левобережные слова -> LEFT, иначе RIGHT. Без сектора -> UNKNOWN. */
+    private fun districtBank(o: Offer): Bank {
+        val d = o.toDistrict
+        if (d.isNullOrBlank()) return Bank.UNKNOWN
+        return if (Geo.bankByText(d) == Bank.LEFT) Bank.LEFT else Bank.RIGHT
+    }
+
     private fun textLeft(o: Offer): Boolean =
         Geo.bankByText(o.toDistrict) == Bank.LEFT || Geo.bankByText(o.to) == Bank.LEFT
 
@@ -468,7 +475,11 @@ class OrderAccessibilityService : AccessibilityService() {
                 val bias = if (loc != null) Coord(loc.latitude, loc.longitude) else null
                 val a = RouteEstimator.geocode(this@OrderAccessibilityService, cfg, o.from, bias)
                     ?: throw IllegalStateException("адрес подачи не найден: " + o.from)
-                val b = RouteEstimator.geocode(this@OrderAccessibilityService, cfg, o.to, bias ?: a)
+                // Название сектора Uklon («Золоті Ворота») помогает TomTom найти правильное место:
+                // «ЦУМ» без него может оказаться другим ЦУМом на другом берегу.
+                val b = (if (!o.toDistrict.isNullOrBlank())
+                    RouteEstimator.geocode(this@OrderAccessibilityService, cfg, o.to + ", " + o.toDistrict, a) else null)
+                    ?: RouteEstimator.geocode(this@OrderAccessibilityService, cfg, o.to, bias ?: a)
                     ?: throw IllegalStateException("адрес назначения не найден: " + o.to)
                 val trip = RouteEstimator.route(this@OrderAccessibilityService, cfg, a, b)
                 // Километры, которые написаны в приложениях, точнее наших: берём их за основу.
@@ -476,7 +487,12 @@ class OrderAccessibilityService : AccessibilityService() {
                 // не совпадает с километрами приложения), его время не используем.
                 val tomKm = trip.meters / 1000.0
                 val appTrip = o.tripKm
-                val trusted = appTrip == null || (appTrip > 0.2 && tomKm / appTrip >= 0.85 && tomKm / appTrip <= 1.2)
+                // Берег по сектору Uklon надёжнее координат: если координаты TomTom говорят «левый берег»,
+                // а сектор правобережный (или наоборот), TomTom нашёл не то место.
+                val textBank = districtBank(o)
+                val coordBank = Geo.bank(b.lat, b.lng)
+                val bankOk = textBank == Bank.UNKNOWN || coordBank == Bank.UNKNOWN || textBank == coordBank
+                val trusted = bankOk && (appTrip == null || (appTrip > 0.2 && tomKm / appTrip >= 0.85 && tomKm / appTrip <= 1.2))
                 val tripKm = appTrip ?: tomKm
                 val pickKm = o.pickupKm ?: 2.5
                 val f = trafficFactor(LocalDateTime.now())
@@ -495,7 +511,7 @@ class OrderAccessibilityService : AccessibilityService() {
                     val pickMin = Calc.quickMin(pickKm, f)
                     legs = Legs(pickMin, tripMin, pickKm, tripKm, 0.0, false)
                 }
-                var bank = if (trusted) Geo.bank(b.lat, b.lng) else Bank.UNKNOWN
+                var bank = if (textBank != Bank.UNKNOWN) textBank else if (trusted) coordBank else Bank.UNKNOWN
                 if (bank == Bank.UNKNOWN) bank = if (textLeft(o)) Bank.LEFT else Bank.RIGHT
                 legsCache[key] = CachedLegs(legs, bank == Bank.LEFT)
                 lastError = ""
@@ -584,7 +600,10 @@ class OrderAccessibilityService : AccessibilityService() {
         val dens = resources.displayMetrics.density
         val results = ArrayList<Pair<ListCard, Result>>()
         for (c in cards) {
-            val r = evaluate(cfg, c.offer, false) ?: continue
+            // Для карточек списка тоже спрашиваем TomTom (результат кэшируется), чтобы метка в списке
+            // совпадала с плашкой открытого заказа.
+            maybeFetchExact(cfg, c.offer)
+            val r = evaluate(cfg, c.offer, true) ?: continue
             results.add(Pair(c, r))
             logOffer(c.offer, r, true)
         }

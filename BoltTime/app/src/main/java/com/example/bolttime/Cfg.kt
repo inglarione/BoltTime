@@ -70,9 +70,17 @@ object Cfg {
         val p = sp(c)
         val day = shiftDay(now)
         if (p.getString("shift_day", "") != day) {
-            p.edit().putString("shift_day", day).putLong("shift_start", now)
+            // Если программу переустановили посреди смены, начало берём по самой ранней записи за сегодня.
+            var start = now
+            try {
+                val db = HistoryDb.get(c)
+                val d0 = db.dayStart(now - 4L * 3600_000L) + 4L * 3600_000L
+                val first = db.firstTs(d0, now + 1)
+                if (first != null && first < start) start = first
+            } catch (e: Exception) {}
+            p.edit().putString("shift_day", day).putLong("shift_start", start)
                 .remove("earn_BOLT").remove("earn_UKLON").apply()
-            return now
+            return start
         }
         return p.getLong("shift_start", now)
     }

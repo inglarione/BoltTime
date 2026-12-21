@@ -60,6 +60,16 @@ class HistoryDb private constructor(ctx: Context) : SQLiteOpenHelper(ctx, "histo
         writableDatabase.insert("earnings", null, v)
     }
 
+    /** Самая ранняя запись за сутки (для начала смены после переустановки). */
+    fun firstTs(from: Long, to: Long): Long? {
+        var best: Long? = null
+        for (t in listOf("offers", "rides", "earnings")) {
+            val c = readableDatabase.rawQuery("SELECT MIN(ts) FROM $t WHERE ts >= ? AND ts < ?", arrayOf(from.toString(), to.toString()))
+            try { if (c.moveToFirst() && !c.isNull(0)) { val v = c.getLong(0); if (best == null || v < best!!) best = v } } finally { c.close() }
+        }
+        return best
+    }
+
     fun earningsCsv(from: Long, to: Long): String {
         val sb = StringBuilder("ts,src,amount,promo_comm\n")
         val c = readableDatabase.rawQuery("SELECT ts, src, amount, promo FROM earnings WHERE ts >= ? AND ts < ? ORDER BY ts",
