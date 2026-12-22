@@ -11,8 +11,8 @@ android {
         applicationId = "com.example.bolttime"
         minSdk = 26
         targetSdk = 34
-        versionCode = 23
-        versionName = "2.22"
+        versionCode = 24
+        versionName = "2.23"
     }
 
     // Постоянная подпись: иначе каждая сборка на GitHub подписана новым ключом и не ставится поверх старой.

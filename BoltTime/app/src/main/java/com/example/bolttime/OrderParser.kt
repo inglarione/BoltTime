@@ -209,7 +209,10 @@ object UklonParser {
             if (n.t < lastKmBottom - 2) continue
             if (distTop != null && n.t >= distTop) break
             val t = n.text.trim()
-            if (Parse.isAddressLike(t) && t !in addrs) addrs.add(t)
+            // Между километрами и строкой секторов стоят только адреса, поэтому там хватает мягкой проверки:
+            // «Автозапчастини Exist.ua» — без номера дома и запятой, но это адрес.
+            val ok = if (distTop != null) Parse.isAddressLoose(t) else Parse.isAddressLike(t)
+            if (ok && t !in addrs) addrs.add(t)
             if (distTop == null && addrs.size == 2) break
             if (addrs.size == 6) break
         }
