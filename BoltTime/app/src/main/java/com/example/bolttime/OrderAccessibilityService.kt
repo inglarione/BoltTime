@@ -55,6 +55,10 @@ class OrderAccessibilityService : AccessibilityService() {
     private val hiddenKeys = HashMap<Src, String>()
 
     private val legsCache = HashMap<String, CachedLegs>()
+    /** Тот же заказ в списке и в карточке: адреса в списке обрезаны, поэтому сверяем по цене, км и секторам. */
+    private val legsAlt = HashMap<String, CachedLegs>()
+    private fun altKey(o: Offer): String =
+        o.src.name + "|" + Math.round(o.price ?: 0.0) + "|" + Math.round((o.tripKm ?: 0.0) * 10) + "|" + (o.toDistrict ?: "")
     private val inflight = HashSet<String>()
     private val failedAt = HashMap<String, Long>()
 
@@ -114,6 +118,7 @@ class OrderAccessibilityService : AccessibilityService() {
         traffic.start()
         // после обновления заново отправляем поездки: в них исправлены старые ошибки
         if (Cfg.once(this, "resend_220")) Cfg.setSyncId(this, "rides", 0L)
+        Cfg.fixShiftStart(this, System.currentTimeMillis())
         refreshPackages(true)
         handler.postDelayed(tickRunnable, 10_000L)
         scheduleScan(300L)
@@ -156,6 +161,7 @@ class OrderAccessibilityService : AccessibilityService() {
         for (t in trackers.values) t.tick(now)
         if (now - lastSyncTry > 20 * 60_000L) maybeSync()
         if (legsCache.size > 150) legsCache.clear()
+        if (legsAlt.size > 150) legsAlt.clear()
         if (failedAt.size > 150) failedAt.clear()
         scheduleScan(0L)
     }
@@ -480,7 +486,7 @@ class OrderAccessibilityService : AccessibilityService() {
         val nowMs = System.currentTimeMillis()
         val cp = calibParams(cfg, nowMs)
         val p = Cfg.params(cfg, cp.first, cp.second)
-        val cached = if (useExact) legsCache[o.key] else null
+        val cached = if (useExact) (legsCache[o.key] ?: legsAlt[altKey(o)]?.takeIf { it.legs.exact }) else null
         val legs = cached?.legs ?: Calc.quickLegs(o, trafficFactor(ldt)) ?: fallbackLegs(o) ?: return null
         val leftDrop = cached?.leftDrop ?: textLeft(o)
         return Calc.evaluate(o, legs, ldt, leftDrop, Cfg.homeActive(this), p)
@@ -552,6 +558,7 @@ class OrderAccessibilityService : AccessibilityService() {
                 var bank = if (textBank != Bank.UNKNOWN) textBank else if (trusted) coordBank else Bank.UNKNOWN
                 if (bank == Bank.UNKNOWN) bank = if (textLeft(o)) Bank.LEFT else Bank.RIGHT
                 legsCache[key] = CachedLegs(legs, bank == Bank.LEFT)
+                if (legs.exact || legsAlt[altKey(o)]?.legs?.exact != true) legsAlt[altKey(o)] = CachedLegs(legs, bank == Bank.LEFT)
                 lastError = ""
             } catch (e: CancellationException) {
                 throw e
@@ -598,6 +605,14 @@ class OrderAccessibilityService : AccessibilityService() {
         }
         val head = Format.headline(r) + (if (r.perHour != null) " · " + r.totalMin + " мин" else "")
         val lines = ArrayList(Format.lines(r, offer, traffic.cityIndex(), Cfg.homeActive(this)))
+        if (!cfg.details) {
+            // Коротко: крупно ₴/час и минуты, под ними только то, что меняет решение.
+            val short = ArrayList<String>()
+            if (offer.stops > 0) short.add("⚠ " + (offer.stops + 2) + " точки")
+            if (r.leftBankWarn) short.add("⚠ левый берег")
+            hud.showPanel(src, r.level, head, short, scale, win)
+            return
+        }
         Hints.needLine(r, offer.price, cfg.greenFrom)?.let { lines.add(it) }
         val ldt = LocalDateTime.now()
         Hints.minutesToRush(ldt)?.let { lines.add("⏰ через " + it + " мин час пик: лучше короткие заказы по правому берегу") }

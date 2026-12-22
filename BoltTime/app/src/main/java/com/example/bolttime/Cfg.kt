@@ -24,6 +24,7 @@ data class Config(
     val probes: Boolean,
     val debug: Boolean,
     val sound: Boolean,
+    val details: Boolean = false,
     val ghRepo: String,
     val ghToken: String,
 )
@@ -56,6 +57,7 @@ object Cfg {
         BoolField("leftBankWarn", "По будням предупреждать о левом береге", true),
         BoolField("probes", "Следить за пробками по городу (раз в 10 минут)", true),
         BoolField("sound", "Звуковой сигнал, когда заказ зелёный", true),
+        BoolField("details", "Подробная плашка (подача, км, комиссия, смена). Выкл = только ₴/час и минуты", false),
         BoolField("debug", "Режим отладки (запоминать тексты экранов)", true),
     )
 
@@ -64,6 +66,17 @@ object Cfg {
         val d = java.util.Calendar.getInstance()
         d.timeInMillis = ms - 4L * 3600_000L
         return String.format(java.util.Locale.US, "%tF", d)
+    }
+
+    /** Начало смены не позже самой ранней записи за сегодня (после переустановки оно могло сдвинуться). */
+    fun fixShiftStart(c: Context, now: Long) {
+        try {
+            val start = shiftStart(c, now)
+            val db = HistoryDb.get(c)
+            val d0 = db.dayStart(now - 4L * 3600_000L) + 4L * 3600_000L
+            val first = db.firstTs(d0, now + 1)
+            if (first != null && first < start) sp(c).edit().putLong("shift_start", first).apply()
+        } catch (e: Exception) {}
     }
 
     fun shiftStart(c: Context, now: Long): Long {
@@ -153,6 +166,7 @@ object Cfg {
             probes = p.getBoolean("probes", true),
             debug = p.getBoolean("debug", true),
             sound = p.getBoolean("sound", true),
+            details = p.getBoolean("details", false),
             ghRepo = str(p, "ghRepo", "inglarione/taxi-data"),
             ghToken = (p.getString("ghToken", "") ?: "").trim(),
         )
