@@ -15,6 +15,7 @@ object Stats {
     fun calibFactor(rides: List<Ride>): Double {
         val ratios = ArrayList<Double>()
         for (r in rides) {
+            if (!r.counted) continue
             val a = r.actMove
             if (a != null && r.predMoveRaw > 1.0 && a >= 2.0 && a <= 150.0) ratios.add(a / r.predMoveRaw)
         }
@@ -27,6 +28,7 @@ object Stats {
     fun waitMedian(rides: List<Ride>): Double? {
         val w = ArrayList<Double>()
         for (r in rides) {
+            if (!r.counted) continue
             val a = r.actWait
             if (a != null && a >= 0.0 && a <= 20.0) w.add(a)
         }
@@ -35,9 +37,14 @@ object Stats {
     }
 
     fun summary(rides: List<Ride>): String {
-        val done = rides.filter { it.actTotal != null }
+        val done = rides.filter { it.actTotal != null && it.counted }
         val sb = StringBuilder()
-        sb.append("Записано заказов: ").append(rides.size).append(", с фактом: ").append(done.size).append("\n")
+        sb.append("Записано заказов: ").append(rides.size).append(", с фактом: ").append(done.size)
+        val cancelled = rides.count { it.status == RideTracker.CANCEL }
+        if (cancelled > 0) sb.append(", отменено: ").append(cancelled)
+        val restored = rides.count { it.status == RideTracker.RESTORED }
+        if (restored > 0) sb.append(", восстановлено по балансу: ").append(restored)
+        sb.append("\n")
         if (done.isEmpty()) {
             sb.append("Пока нет завершённых поездок. Они записываются, когда вы принимаете заказ, оценённый приложением, и довозите пассажира.\n")
             return sb.toString()

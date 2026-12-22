@@ -11,8 +11,18 @@ android {
         applicationId = "com.example.bolttime"
         minSdk = 26
         targetSdk = 34
-        versionCode = 16
-        versionName = "2.15"
+        versionCode = 18
+        versionName = "2.17"
+    }
+
+    // Постоянная подпись: иначе каждая сборка на GitHub подписана новым ключом и не ставится поверх старой.
+    signingConfigs {
+        getByName("debug") {
+            storeFile = file("debug.keystore")
+            storePassword = "android"
+            keyAlias = "androiddebugkey"
+            keyPassword = "android"
+        }
     }
 
     compileOptions {

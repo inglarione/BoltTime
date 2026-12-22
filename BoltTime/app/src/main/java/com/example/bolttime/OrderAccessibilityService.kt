@@ -34,16 +34,6 @@ class OrderAccessibilityService : AccessibilityService() {
     }
 
     private class CachedLegs(val legs: Legs, val leftDrop: Boolean)
-    private class Shown(val offer: Offer, val result: Result, val ts: Long)
-
-    private class Active(val src: Src, val offer: Offer, val result: Result, val t0: Long) {
-        var tWait = 0L
-        var tTrip = 0L
-        var noneSince = 0L
-        var wazePick: Double? = null
-        var wazeTrip: Double? = null
-        var paid: Double? = null
-    }
 
     private var lastWazeEta: WazeParser.Eta? = null
     private var lastWazeAt = 0L
@@ -76,8 +66,34 @@ class OrderAccessibilityService : AccessibilityService() {
     private val soundedKeys = HashSet<String>()
     @Volatile private var syncing = false
     private var lastSyncTry = 0L
-    private val lastShown = HashMap<Src, Shown>()
-    private var active: Active? = null
+    private val sink = object : RideTracker.Sink {
+        override fun insert(r: Ride): Long {
+            var id = 0L
+            try {
+                id = HistoryDb.get(this@OrderAccessibilityService).insert(r)
+            } catch (e: Exception) {
+                lastError = "история: " + (e.message ?: "?")
+            }
+            calibAt = 0L
+            lastSyncTry = 0L
+            return id
+        }
+
+        override fun update(r: Ride) {
+            try {
+                HistoryDb.get(this@OrderAccessibilityService).update(r)
+                // запись уже могла уйти на GitHub: пусть день отправится ещё раз
+                val ctx = this@OrderAccessibilityService
+                if (Cfg.syncId(ctx, "rides") >= r.id) Cfg.setSyncId(ctx, "rides", r.id - 1)
+            } catch (e: Exception) {
+                lastError = "история: " + (e.message ?: "?")
+            }
+            calibAt = 0L
+            lastSyncTry = 0L
+        }
+    }
+    private val trackers = mapOf(Src.BOLT to RideTracker(Src.BOLT, sink), Src.UKLON to RideTracker(Src.UKLON, sink))
+    private fun tracker(src: Src): RideTracker = trackers.getValue(src)
 
     private var testOffer: Offer? = null
     private var testUntil = 0L
@@ -96,6 +112,8 @@ class OrderAccessibilityService : AccessibilityService() {
         hud = Hud(this, { src -> onPanelTap(src) }, { onPanelLong() })
         traffic = TrafficMonitor(this, scope) { System.currentTimeMillis() - lastWatchedSeen < 3 * 60_000L }
         traffic.start()
+        // после обновления заново отправляем поездки: в них исправлены старые ошибки
+        if (Cfg.once(this, "resend_216")) Cfg.setSyncId(this, "rides", 0L)
         refreshPackages(true)
         handler.postDelayed(tickRunnable, 10_000L)
         scheduleScan(300L)
@@ -135,11 +153,7 @@ class OrderAccessibilityService : AccessibilityService() {
     private fun tick() {
         val now = System.currentTimeMillis()
         refreshPackages(false)
-        val a = active
-        if (a != null) {
-            if (a.noneSince > 0 && now - a.noneSince > 45_000L) finishRide(a)
-            else if (now - a.t0 > 3 * 3600_000L) active = null
-        }
+        for (t in trackers.values) t.tick(now)
         if (now - lastSyncTry > 20 * 60_000L) maybeSync()
         if (legsCache.size > 150) legsCache.clear()
         if (failedAt.size > 150) failedAt.clear()
@@ -321,8 +335,11 @@ class OrderAccessibilityService : AccessibilityService() {
             sb.append("Bolt: ").append(bolt.nodes.size).append(" текстов, ")
                 .append(if (offer != null) "заказ найден" else "заказа нет").append(", этап ").append(phase).append("\n")
             if (offer != null) focusB = offer
-            trackPhase(Src.BOLT, phase, now)
-            EarningsParser.bolt(bolt.nodes)?.let { noteEarning(Src.BOLT, it, null, now) }
+            tracker(Src.BOLT).onPhase(phase, now)
+            EarningsParser.bolt(bolt.nodes)?.let {
+                if (phase == Phase.NONE && offer == null) tracker(Src.BOLT).onIdle(now)
+                noteEarning(Src.BOLT, it, null, now)
+            }
             // В Bolt включён «домой» -> и у нас режим «домой»: заказы на левый берег не помечаются.
             if (BoltFlags.home(bolt.nodes)) Cfg.extendHome(this, 20 * 60_000L)
             if (BoltFlags.gpsBad(bolt.nodes) && now - lastGpsBadAt > 5 * 60_000L) {
@@ -345,9 +362,12 @@ class OrderAccessibilityService : AccessibilityService() {
             }
             sb.append("Uklon: ").append(uklon.nodes.size).append(" текстов, ")
                 .append(if (detail != null) "заказ найден" else "карточек: " + cards.size).append(", этап ").append(phase).append("\n")
-            trackPhase(Src.UKLON, phase, now)
-            PaidParser.uklon(uklon.nodes)?.let { p -> active?.let { if (it.src == Src.UKLON) it.paid = p } }
-            EarningsParser.uklon(uklon.nodes, uklon.win)?.let { noteEarning(Src.UKLON, it, EarningsParser.uklonPromo(uklon.nodes), now) }
+            tracker(Src.UKLON).onPhase(phase, now)
+            PaidParser.uklon(uklon.nodes)?.let { p -> tracker(Src.UKLON).active?.paid = p }
+            EarningsParser.uklon(uklon.nodes, uklon.win)?.let {
+                if (phase == Phase.NONE && detail == null) tracker(Src.UKLON).onIdle(now)
+                noteEarning(Src.UKLON, it, EarningsParser.uklonPromo(uklon.nodes), now)
+            }
             if (cfg.debug) {
                 val slot = if (detail != null) "uklon_detail" else if (phase != Phase.NONE) "uklon_active_$phase"
                 else if (cards.isNotEmpty()) "uklon_list" else "uklon_other"
@@ -377,7 +397,7 @@ class OrderAccessibilityService : AccessibilityService() {
         val now = System.currentTimeMillis()
         lastWazeEta = eta
         lastWazeAt = now
-        val a = active ?: return
+        val a = trackers.values.mapNotNull { it.active }.maxByOrNull { it.t0 } ?: return
         val km = eta.km ?: return
         fun near(target: Double?): Boolean =
             target != null && target > 0.3 && km >= target * 0.7 - 0.5 && km <= target * 1.4 + 0.5
@@ -404,8 +424,10 @@ class OrderAccessibilityService : AccessibilityService() {
         lastEarning[src] = amount
         lastEarningAt[src] = now
         Cfg.shiftStart(this, now)
+        val before = Cfg.savedEarning(this, src.name)
         Cfg.saveEarning(this, src.name, amount)
         try { HistoryDb.get(this).insertEarning(now, src.name, amount, promo) } catch (e: Exception) {}
+        if (before != null && amount > before) tracker(src).onEarned(amount - before, now)
     }
 
     // ------------------------------------------------------------------ расчёт
@@ -548,7 +570,7 @@ class OrderAccessibilityService : AccessibilityService() {
         if (offer !== testOffer) {
             logOffer(offer, r, false)
             maybeFetchExact(cfg, offer)
-            lastShown[offer.src] = Shown(offer, r, System.currentTimeMillis())
+            tracker(offer.src).offerSeen(offer, r, System.currentTimeMillis())
         }
         if (hiddenKeys[src] == offer.key) {
             hud.hidePanel(src)
@@ -676,64 +698,6 @@ class OrderAccessibilityService : AccessibilityService() {
                 testOffer = null
             }
             scheduleScan(0L)
-        }
-    }
-
-    // ------------------------------------------------------------------ история поездок
-
-    private fun trackPhase(src: Src, phase: Phase, now: Long) {
-        if (phase != Phase.NONE) {
-            var a = active
-            if (a == null) {
-                val s = lastShown[src] ?: return
-                if (now - s.ts > 10 * 60_000L) return
-                a = Active(src, s.offer, s.result, now)
-                active = a
-                lastShown.remove(src)
-            } else if (a.src != src) {
-                return
-            }
-            a.noneSince = 0L
-            if (phase == Phase.WAIT && a.tWait == 0L) a.tWait = now
-            if (phase == Phase.TRIP) {
-                if (a.tTrip == 0L) a.tTrip = now
-            }
-        } else {
-            val a = active ?: return
-            if (a.src != src) return
-            if (a.noneSince == 0L) a.noneSince = now
-        }
-    }
-
-    private fun finishRide(a: Active) {
-        active = null
-        if (a.tTrip == 0L) return // заказ отменили, поездки не было
-        val end = a.noneSince
-        val totalMin = (end - a.t0) / 60000.0
-        if (totalMin < 3.0 || totalMin > 240.0) return
-        val hasWait = a.tWait > 0L
-        val pickup = if (hasWait) (a.tWait - a.t0) / 60000.0 else null
-        val wait = if (hasWait) (a.tTrip - a.tWait) / 60000.0 else null
-        val trip = (end - a.tTrip) / 60000.0
-        val move = if (pickup != null) pickup + trip else null
-        val net = a.result.net
-        val perHour = if (net != null) net / (totalMin / 60.0) else null
-        try {
-            HistoryDb.get(this).insert(
-                Ride(
-                    id = 0L, ts = a.t0, src = a.src.name, from = a.offer.from, to = a.offer.to, net = net,
-                    predTotal = a.result.totalExact, predMoveRaw = a.result.rawMoveMin, predWait = a.result.waitMin.toDouble(),
-                    predPerHour = a.result.perHour, actMove = move, actWait = wait, actTotal = totalMin,
-                    actPerHour = perHour, rush = a.result.rush, leftWarn = a.result.leftBankWarn,
-                    wazePick = a.wazePick, wazeTrip = a.wazeTrip, paid = a.paid,
-                    fromD = a.offer.fromDistrict, toD = a.offer.toDistrict,
-                )
-            )
-            calibAt = 0L
-            lastSyncTry = 0L
-            maybeSync()
-        } catch (e: Exception) {
-            lastError = "история: " + (e.message ?: "?")
         }
     }
 

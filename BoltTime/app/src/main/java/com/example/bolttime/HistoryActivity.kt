@@ -79,7 +79,13 @@ class HistoryActivity : Activity() {
         for (r in rides) {
             val sb = StringBuilder()
             sb.append(fmt.format(Date(r.ts))).append("  ").append(if (r.src == "UKLON") "Uklon" else "Bolt")
-            sb.append(if (r.rush) "  час пик" else "").append("\n")
+            sb.append(if (r.rush) "  час пик" else "")
+            when (r.status) {
+                RideTracker.CANCEL -> sb.append("  ❌ отменён")
+                RideTracker.RESTORED -> sb.append("  ↩ восстановлен по балансу")
+                "merged" -> sb.append("  ⚠ несколько заказов в одной записи")
+            }
+            sb.append("\n")
             sb.append(r.from).append(" → ").append(r.to).append("\n")
             val at = r.actTotal
             sb.append("Прогноз: ").append(Math.round(r.predTotal)).append(" мин")
@@ -92,6 +98,8 @@ class HistoryActivity : Activity() {
                 if (aw != null) sb.append(" (ожидание ").append(String.format(Locale.US, "%.0f", aw)).append(")")
                 val ap = r.actPerHour
                 if (ap != null) sb.append(", ").append(Math.round(ap)).append(" ₴/ч")
+                val earned = r.earned
+                if (earned != null) sb.append(", начислено ").append(Math.round(earned)).append(" ₴")
                 sb.append("\n")
             }
             root.addView(TextView(this).apply {
