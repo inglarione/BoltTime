@@ -40,17 +40,10 @@ class HistoryDb private constructor(ctx: Context) : SQLiteOpenHelper(ctx, "histo
         createOffers(db)
         createEarnings(db)
         addWaze(db)
-        addStatus(db)
-    }
-
-    private fun addStatus(db: SQLiteDatabase) {
-        for (col in listOf("earned REAL", "status TEXT")) {
-            try { db.execSQL("ALTER TABLE rides ADD COLUMN " + col) } catch (e: Exception) {}
-        }
     }
 
     private fun addWaze(db: SQLiteDatabase) {
-        for (col in listOf("waze_pick", "waze_trip", "paid", "from_d", "to_d")) {
+        for (col in listOf("waze_pick", "waze_trip", "paid", "from_d", "to_d", "pred_pick", "pred_trip", "act_pick", "act_trip", "stops")) {
             try { db.execSQL("ALTER TABLE rides ADD COLUMN $col " + (if (col.endsWith("_d")) "TEXT" else "REAL")) } catch (e: Exception) {}
         }
     }
@@ -104,14 +97,7 @@ class HistoryDb private constructor(ctx: Context) : SQLiteOpenHelper(ctx, "histo
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
         if (oldVersion < 2) createOffers(db)
         if (oldVersion < 3) createEarnings(db)
-        if (oldVersion < 4) addWaze(db)
-        if (oldVersion < 5) {
-            addStatus(db)
-            // Старые ошибки: отмены, записанные как поездки, и несколько заказов подряд в одной записи.
-            db.execSQL("UPDATE rides SET status = 'cancel', act_per_hour = NULL WHERE act_move IS NOT NULL AND pred_move_raw > 5 AND act_move < pred_move_raw * 0.4")
-            db.execSQL("UPDATE rides SET status = 'merged', act_per_hour = NULL WHERE act_move IS NOT NULL AND pred_move_raw > 5 AND act_move > pred_move_raw * 2.5")
-            db.execSQL("UPDATE rides SET act_wait = NULL, act_move = NULL WHERE act_wait < 0")
-        }
+        if (oldVersion < 5) addWaze(db)
     }
 
     /** Журнал всех увиденных предложений (не только принятых): для анализа часов пик, цен за км и районов. */
@@ -217,13 +203,7 @@ class HistoryDb private constructor(ctx: Context) : SQLiteOpenHelper(ctx, "histo
         return sb.toString()
     }
 
-    fun insert(r: Ride): Long = writableDatabase.insert("rides", null, values(r))
-
-    fun update(r: Ride) {
-        writableDatabase.update("rides", values(r), "id = ?", arrayOf(r.id.toString()))
-    }
-
-    private fun values(r: Ride): ContentValues {
+    fun insert(r: Ride) {
         val v = ContentValues()
         v.put("ts", r.ts)
         v.put("src", r.src)
@@ -234,10 +214,10 @@ class HistoryDb private constructor(ctx: Context) : SQLiteOpenHelper(ctx, "histo
         v.put("pred_move_raw", r.predMoveRaw)
         v.put("pred_wait", r.predWait)
         if (r.predPerHour != null) v.put("pred_per_hour", r.predPerHour)
-        v.put("act_move", r.actMove)
-        v.put("act_wait", r.actWait)
-        v.put("act_total", r.actTotal)
-        v.put("act_per_hour", r.actPerHour)
+        if (r.actMove != null) v.put("act_move", r.actMove)
+        if (r.actWait != null) v.put("act_wait", r.actWait)
+        if (r.actTotal != null) v.put("act_total", r.actTotal)
+        if (r.actPerHour != null) v.put("act_per_hour", r.actPerHour)
         v.put("rush", if (r.rush) 1 else 0)
         v.put("left_warn", if (r.leftWarn) 1 else 0)
         if (r.wazePick != null) v.put("waze_pick", r.wazePick)
@@ -245,9 +225,12 @@ class HistoryDb private constructor(ctx: Context) : SQLiteOpenHelper(ctx, "histo
         if (r.paid != null) v.put("paid", r.paid)
         if (r.fromD != null) v.put("from_d", r.fromD)
         if (r.toD != null) v.put("to_d", r.toD)
-        if (r.earned != null) v.put("earned", r.earned)
-        if (r.status != null) v.put("status", r.status)
-        return v
+        if (r.predPick != null) v.put("pred_pick", r.predPick)
+        if (r.predTrip != null) v.put("pred_trip", r.predTrip)
+        if (r.actPick != null) v.put("act_pick", r.actPick)
+        if (r.actTrip != null) v.put("act_trip", r.actTrip)
+        v.put("stops", r.stops)
+        writableDatabase.insert("rides", null, v)
     }
 
     private fun dbl(c: Cursor, name: String): Double? {
@@ -283,8 +266,9 @@ class HistoryDb private constructor(ctx: Context) : SQLiteOpenHelper(ctx, "histo
                         paid = dbl(c, "paid"),
                         fromD = c.getString(c.getColumnIndexOrThrow("from_d")),
                         toD = c.getString(c.getColumnIndexOrThrow("to_d")),
-                        earned = dbl(c, "earned"),
-                        status = c.getString(c.getColumnIndexOrThrow("status")),
+                        predPick = dbl(c, "pred_pick"), predTrip = dbl(c, "pred_trip"),
+                        actPick = dbl(c, "act_pick"), actTrip = dbl(c, "act_trip"),
+                        stops = dbl(c, "stops")?.toInt() ?: 0,
                     )
                 )
             }
@@ -301,7 +285,7 @@ class HistoryDb private constructor(ctx: Context) : SQLiteOpenHelper(ctx, "histo
     fun csv(): String = ridesCsv(0L, Long.MAX_VALUE, false)
 
     fun ridesCsv(from: Long, to: Long, anon: Boolean): String {
-        val sb = StringBuilder("ts,src,net,pred_total,pred_move_raw,pred_wait,pred_per_hour,act_move,act_wait,act_total,act_per_hour,rush,left_warn,from,to,waze_pick,waze_trip,paid,from_d,to_d,end,earned,status\n")
+        val sb = StringBuilder("ts,src,net,pred_total,pred_move_raw,pred_wait,pred_per_hour,act_move,act_wait,act_total,act_per_hour,rush,left_warn,from,to,waze_pick,waze_trip,paid,from_d,to_d,end,pred_pick,act_pick,pred_trip,act_trip,stops\n")
         fun place(v: String): String = (if (anon) AddrNorm.coarse(v) else v).replace('"', '\'')
         for (r in recent(5000).filter { it.ts >= from && it.ts < to }.reversed()) {
             fun d(v: Double?): String = if (v == null) "" else String.format(Locale.US, "%.1f", v)
@@ -314,8 +298,9 @@ class HistoryDb private constructor(ctx: Context) : SQLiteOpenHelper(ctx, "histo
                 .append('"').append(place(r.from)).append("\",\"").append(place(r.to)).append("\",")
                 .append(d(r.wazePick)).append(',').append(d(r.wazeTrip)).append(',').append(d(r.paid)).append(',')
                 .append('"').append((r.fromD ?: "").replace('"', '\'')).append("\",\"").append((r.toD ?: "").replace('"', '\'')).append("\",")
-                .append(if (r.actTotal != null) java.text.SimpleDateFormat("HH:mm", Locale.US).format(java.util.Date(r.ts + (r.actTotal * 60000).toLong())) else "")
-                .append(',').append(d(r.earned)).append(',').append(r.status ?: "").append('\n')
+                .append(if (r.actTotal != null) java.text.SimpleDateFormat("HH:mm", Locale.US).format(java.util.Date(r.ts + (r.actTotal * 60000).toLong())) else "").append(',')
+                .append(d(r.predPick)).append(',').append(d(r.actPick)).append(',').append(d(r.predTrip)).append(',')
+                .append(d(r.actTrip)).append(',').append(r.stops).append('\n')
         }
         return sb.toString()
     }

@@ -38,11 +38,11 @@ object Cfg {
         Field("region", "Код страны, 2 буквы", "UA", false),
         Field("red", "Красный, если доход в час ниже (₴)", "500", true),
         Field("green", "Зелёный, если доход в час от (₴)", "600", true),
-        Field("wait", "Ожидание пассажира, мин", "6", true),
+        Field("wait", "Ожидание пассажира, мин", "4", true),
         Field("overhead", "Запас на посадку и завершение, мин", "2", true),
         Field("calibManual", "Ручная поправка времени дороги (если автоподстройка выключена)", "1.0", true),
         Field("commCash", "Комиссия Uklon, наличные, %", "25", true),
-        Field("commCard", "Комиссия Uklon, карта, %", "27", true),
+        Field("commCard", "Комиссия Uklon, карта, % (25% Uklon + 2% при выводе на карту)", "27", true),
         Field("commExtra", "Добавка комиссии с 1 января 2027, п.п.", "10", true),
         Field("size", "Размер плашек (1.0 мелко, 1.3 обычно). Ещё можно растянуть двумя пальцами", "1.3", true),
         Field("ghRepo", "Репозиторий для статистики (владелец/имя)", "inglarione/taxi-data", false),
@@ -89,20 +89,6 @@ object Cfg {
         sp(c).edit().putFloat("earn_$src", v.toFloat()).apply()
     }
 
-    /** Последний прочитанный за эту смену баланс или null, если его ещё не было. */
-    fun savedEarning(c: Context, src: String): Double? {
-        val p = sp(c)
-        return if (p.contains("earn_$src")) p.getFloat("earn_$src", 0f).toDouble() else null
-    }
-
-    /** true только один раз для каждого ключа. */
-    fun once(c: Context, key: String): Boolean {
-        val p = sp(c)
-        if (p.getBoolean("once_$key", false)) return false
-        p.edit().putBoolean("once_$key", true).apply()
-        return true
-    }
-
     fun earnedToday(c: Context): Double {
         val p = sp(c)
         return p.getFloat("earn_BOLT", 0f).toDouble() + p.getFloat("earn_UKLON", 0f).toDouble()
@@ -118,15 +104,28 @@ object Cfg {
     private fun dbl(p: SharedPreferences, k: String, def: Double): Double =
         (p.getString(k, "") ?: "").trim().replace(',', '.').toDoubleOrNull() ?: def
 
+    /**
+     * 22.12.2026: реальное ожидание выходит около 4 минут, а не 6.
+     * Один раз меняем старые значения по умолчанию (если вы их не меняли сами).
+     */
+    private fun migrate(p: SharedPreferences) {
+        if (p.getBoolean("mig_2_18", false)) return
+        val e = p.edit()
+        val w = (p.getString("wait", "") ?: "").trim()
+        if (w == "" || w == "6") e.putString("wait", "4")
+        e.putBoolean("mig_2_18", true).apply()
+    }
+
     fun load(c: Context): Config {
         val p = sp(c)
+        migrate(p)
         return Config(
             apiKey = (p.getString("apiKey", "") ?: "").trim(),
             city = str(p, "city", "Київ"),
             region = (p.getString("region", "UA") ?: "UA").trim().uppercase(),
             redBelow = dbl(p, "red", 500.0),
             greenFrom = dbl(p, "green", 600.0),
-            waitMin = dbl(p, "wait", 6.0),
+            waitMin = dbl(p, "wait", 4.0),
             overheadMin = dbl(p, "overhead", 2.0),
             manualCalib = dbl(p, "calibManual", 1.0),
             commCash = dbl(p, "commCash", 25.0),

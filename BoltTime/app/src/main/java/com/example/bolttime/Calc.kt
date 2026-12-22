@@ -34,12 +34,16 @@ object Calc {
     fun quickMin(km: Double, factor: Double): Double = km / freeSpeedKmh(km) * 60.0 * factor
 
     /** Быстрая оценка без запросов в интернет: по километрам из самого приложения. */
+    const val STOP_MIN = 3.0
+
     fun quickLegs(o: Offer, factor: Double): Legs? {
         val trip = o.tripKm ?: return null
         val pick = o.pickupKm ?: 2.5
         val f = if (factor < 0.4) 0.4 else factor
         val pm = quickMin(pick, f)
-        val tm = quickMin(trip, f)
+        // Длинные поездки идут в основном по трассе и проспектам, городские пробки влияют меньше.
+        val ft = if (trip > 15.0) 1.0 + (f - 1.0) * Math.max(0.4, 15.0 / trip) else f
+        val tm = quickMin(trip, ft)
         val delay = pm + tm - quickMin(pick, 1.0) - quickMin(trip, 1.0)
         return Legs(pm, tm, pick, trip, delay, false)
     }
@@ -73,7 +77,9 @@ object Calc {
         val rawMove = legs.pickupMin + legs.tripMin
         val pick = legs.pickupMin * p.calib
         val trip = legs.tripMin * p.calib
-        val total = pick + trip + p.waitMin + p.overheadMin
+        // На каждой промежуточной остановке закладываем 3 минуты: пассажир выходит, возвращается.
+        val stopMin = o.stops * STOP_MIN
+        val total = pick + trip + p.waitMin + p.overheadMin + stopMin
         val netPrice = net(o, now, p)
         val perHour: Double? = if (netPrice != null && total > 0.0) netPrice / (total / 60.0) else null
         val warn = p.leftBankWarn && leftDrop && !homeMode && !weekend
@@ -93,7 +99,7 @@ object Calc {
         val pi = Math.round(pick).toInt()
         val wi = Math.round(p.waitMin).toInt()
         val ti = Math.round(trip).toInt()
-        val oi = Math.round(p.overheadMin).toInt()
+        val oi = Math.round(p.overheadMin + stopMin).toInt()
         return Result(
             totalMin = pi + wi + ti + oi,
             pickupMin = pi,
@@ -190,6 +196,7 @@ object Format {
                 out.add("💰 " + Math.round(net) + " ₴ чистыми")
             }
         }
+        if (o.stops > 0) out.add("⚠ " + (o.stops + 2) + " точки: ожидание на остановке обычно не оплачивается")
         if (r.leftBankWarn) {
             out.add("⚠ левый берег. Едете домой? Зажмите плашку")
         } else if (homeMode && r.leftDrop) {

@@ -71,9 +71,11 @@ object RouteEstimator {
     }
 
     /** Маршрут между двумя точками: время с пробками, без пробок и длина. */
-    suspend fun route(ctx: Context, cfg: Config, a: Coord, b: Coord): Leg = withContext(Dispatchers.IO) {
+    suspend fun route(ctx: Context, cfg: Config, a: Coord, b: Coord, via: List<Coord> = emptyList()): Leg = withContext(Dispatchers.IO) {
+        // A → остановки по порядку → B: TomTom считает весь путь через все точки.
+        val pts = (listOf(a) + via + listOf(b)).joinToString(":") { "${f6(it.lat)},${f6(it.lng)}" }
         val url = "https://api.tomtom.com/routing/1/calculateRoute/" +
-            "${f6(a.lat)},${f6(a.lng)}:${f6(b.lat)},${f6(b.lng)}/json" +
+            "$pts/json" +
             "?key=${cfg.apiKey}&traffic=true&travelMode=car&routeType=fastest&computeTravelTimeFor=all"
         val routes = JSONObject(httpGet(ctx, url)).optJSONArray("routes")
         if (routes == null || routes.length() == 0) throw IllegalStateException("Маршрут не найден")

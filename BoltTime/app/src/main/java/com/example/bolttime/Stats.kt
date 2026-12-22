@@ -15,11 +15,15 @@ object Stats {
     fun calibFactor(rides: List<Ride>): Double {
         val ratios = ArrayList<Double>()
         for (r in rides) {
-            if (!r.counted) continue
             val a = r.actMove
-            if (a != null && r.predMoveRaw > 1.0 && a >= 2.0 && a <= 150.0) ratios.add(a / r.predMoveRaw)
+            if (r.stops > 0) continue
+            if (a == null || r.predMoveRaw <= 1.0 || a < 2.0 || a > 150.0) continue
+            val k = a / r.predMoveRaw
+            // Явно сломанные записи (склеенные заказы, неузнанный экран) не берём.
+            if (k < 0.35 || k > 2.5) continue
+            ratios.add(k)
         }
-        if (ratios.size < 8) return 1.0
+        if (ratios.size < 5) return 1.0
         val m = median(ratios) ?: return 1.0
         return if (m < 0.8) 0.8 else if (m > 1.8) 1.8 else m
     }
@@ -28,23 +32,18 @@ object Stats {
     fun waitMedian(rides: List<Ride>): Double? {
         val w = ArrayList<Double>()
         for (r in rides) {
-            if (!r.counted) continue
             val a = r.actWait
+            if (r.stops > 0) continue
             if (a != null && a >= 0.0 && a <= 20.0) w.add(a)
         }
-        if (w.size < 8) return null
+        if (w.size < 5) return null
         return median(w)
     }
 
     fun summary(rides: List<Ride>): String {
-        val done = rides.filter { it.actTotal != null && it.counted }
+        val done = rides.filter { it.actTotal != null }
         val sb = StringBuilder()
-        sb.append("Записано заказов: ").append(rides.size).append(", с фактом: ").append(done.size)
-        val cancelled = rides.count { it.status == RideTracker.CANCEL }
-        if (cancelled > 0) sb.append(", отменено: ").append(cancelled)
-        val restored = rides.count { it.status == RideTracker.RESTORED }
-        if (restored > 0) sb.append(", восстановлено по балансу: ").append(restored)
-        sb.append("\n")
+        sb.append("Записано заказов: ").append(rides.size).append(", с фактом: ").append(done.size).append("\n")
         if (done.isEmpty()) {
             sb.append("Пока нет завершённых поездок. Они записываются, когда вы принимаете заказ, оценённый приложением, и довозите пассажира.\n")
             return sb.toString()

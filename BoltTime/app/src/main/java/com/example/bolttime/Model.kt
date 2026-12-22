@@ -28,6 +28,10 @@ data class Offer(
     val cash: Boolean?,
     val fromDistrict: String? = null,
     val toDistrict: String? = null,
+    /** Промежуточных остановок (0 — обычный заказ A → B). */
+    val stops: Int = 0,
+    /** Адреса промежуточных остановок по порядку (A → via… → B). */
+    val via: List<String> = emptyList(),
 ) {
     val key: String get() = src.name + "|" + from + "|" + to + "|" + (price ?: 0.0)
 }
@@ -101,10 +105,9 @@ data class Ride(
     val paid: Double? = null,
     val fromD: String? = null,
     val toD: String? = null,
-    /** На сколько вырос баланс приложения за эту поездку. */
-    val earned: Double? = null,
-    /** ok, cancel (отменён), restored (восстановлен по балансу), merged (старая склейка). null = старая запись. */
-    val status: String? = null,
-) {
-    val counted: Boolean get() = status == null || status == RideTracker.OK
-}
+    val predPick: Double? = null,
+    val predTrip: Double? = null,
+    val actPick: Double? = null,
+    val actTrip: Double? = null,
+    val stops: Int = 0,
+)

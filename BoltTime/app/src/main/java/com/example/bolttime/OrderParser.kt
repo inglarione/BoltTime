@@ -201,12 +201,17 @@ object UklonParser {
         val pickNode: Node? = kmNodes.firstOrNull { it !== tripNode }
         val lastKmBottom = kmNodes.maxOf { it.b }
 
+        // Все адреса маршрута (между километрами и строкой районов «X → Y»). Первый — подача, последний — куда едем;
+        // между ними промежуточные остановки.
+        val distTop = nodes.firstOrNull { it.t >= lastKmBottom - 2 && districtRe.containsMatchIn(it.text) && it.text.length < 70 }?.t
         val addrs = ArrayList<String>()
         for (n in nodes) {
             if (n.t < lastKmBottom - 2) continue
+            if (distTop != null && n.t >= distTop) break
             val t = n.text.trim()
             if (Parse.isAddressLike(t) && t !in addrs) addrs.add(t)
-            if (addrs.size == 2) break
+            if (distTop == null && addrs.size == 2) break
+            if (addrs.size == 6) break
         }
         if (addrs.size < 2) return null
 
@@ -229,7 +234,7 @@ object UklonParser {
         return Offer(
             src = Src.UKLON,
             from = addrs[0],
-            to = addrs[1],
+            to = addrs[addrs.size - 1],
             price = ph.value,
             priceGross = true,
             pickupKm = if (pickNode != null) kmVal(pickNode) else null,
@@ -240,7 +245,20 @@ object UklonParser {
             cash = Parse.cashFlag(nodes),
             fromDistrict = d1,
             toDistrict = d2,
+            stops = addrs.size - 2,
+            via = addrs.subList(1, addrs.size - 1).toList(),
         )
+    }
+
+    /** Зелёная цифра между километрами в списке («1») — число промежуточных остановок. */
+    private fun stopsBetween(inCard: List<Node>, k1: Node, k2: Node, leftLimit: Int): Int {
+        for (n in inCard) {
+            if (n === k1 || n === k2 || n.l > leftLimit) continue
+            val t = n.text.trim()
+            if (!Regex("""^[1-9]$""").matches(t)) continue
+            if (n.t >= k1.b && n.b <= k2.t + 2) return t.toInt()
+        }
+        return 0
     }
 
     /** Карточки списка «Ефір»: у каждой цена, километры, адреса. win = [l, t, r, b] окна Uklon. */
@@ -318,6 +336,7 @@ object UklonParser {
                 cash = null,
                 fromDistrict = district(a1),
                 toDistrict = district(a2),
+                stops = stopsBetween(inCard, kms[0].first, kms[1].first, leftLimit),
             )
             if (offer.price == null) continue
             val pk = inCard.firstOrNull { Parse.perKmRe.containsMatchIn(it.text) }
@@ -346,8 +365,16 @@ object PhaseDetector {
         if (all.contains("принять") || all.contains("прийняти")) return Phase.NONE
         if (all.contains("завершить поездку") || all.contains("завершити поїздку") || all.contains("завершить")) return Phase.TRIP
         if (all.contains("начать поездку") || all.contains("почати поїздку")) return Phase.WAIT
+        if (Regex("""\d{1,2}:\d{2}\s*(ожидание|очікування)""").containsMatchIn(all)) return Phase.WAIT
         if (all.contains("я на месте") || all.contains("прибыл") || all.contains("на месте")) return Phase.TO_PICKUP
         return Phase.NONE
+    }
+
+    /** Bolt в заказе со свёрнутой шторкой: «4 мин» и «1,7 км • 09:19», без кнопок. */
+    fun boltInRide(nodes: List<Node>): Boolean {
+        val all = nodes.joinToString("\n") { it.text }.lowercase()
+        if (all.contains("принять") || all.contains("прийняти")) return false
+        return Regex("""\d+(?:[.,]\d+)?\s*(км|м)\s*[•·]\s*\d{1,2}:\d{2}""").containsMatchIn(all)
     }
 
     /** Таймер ожидания «02:06», если он на экране. */
@@ -419,6 +446,15 @@ object WazeParser {
         else minRe.find(txt)?.groupValues?.get(1)?.toDoubleOrNull() ?: return null
         val km = kmRe.find(txt)?.groupValues?.get(1)?.let { Parse.num(it) }
         return Eta(min, km)
+    }
+}
+
+/** Bolt во время заказа: «Priority · 191,19 ₴ · Доход с учетом налога». */
+object BoltIncome {
+    private val re = Regex("""(\d[\d\s\u00A0]*(?:[.,]\d{1,2})?)\s*₴\s*[·•]?\s*доход""", RegexOption.IGNORE_CASE)
+    fun parse(nodes: List<Node>): Double? {
+        for (n in nodes) { val m = re.find(n.text) ?: continue; return Parse.num(m.groupValues[1]) }
+        return null
     }
 }
 
