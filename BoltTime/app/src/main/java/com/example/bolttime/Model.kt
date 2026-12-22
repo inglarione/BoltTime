@@ -110,4 +110,10 @@ data class Ride(
     val actPick: Double? = null,
     val actTrip: Double? = null,
     val stops: Int = 0,
-)
+    /** На сколько вырос баланс приложения за эту поездку. */
+    val earned: Double? = null,
+    /** ok, cancel (отменён), restored (восстановлен по балансу), merged (старая склейка). null = старая запись. */
+    val status: String? = null,
+) {
+    val counted: Boolean get() = status == null || status == RideTracker.OK
+}

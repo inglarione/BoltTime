@@ -89,6 +89,20 @@ object Cfg {
         sp(c).edit().putFloat("earn_$src", v.toFloat()).apply()
     }
 
+    /** Последний прочитанный за эту смену баланс или null, если его ещё не было. */
+    fun savedEarning(c: Context, src: String): Double? {
+        val p = sp(c)
+        return if (p.contains("earn_$src")) p.getFloat("earn_$src", 0f).toDouble() else null
+    }
+
+    /** true только один раз для каждого ключа. */
+    fun once(c: Context, key: String): Boolean {
+        val p = sp(c)
+        if (p.getBoolean("once_$key", false)) return false
+        p.edit().putBoolean("once_$key", true).apply()
+        return true
+    }
+
     fun earnedToday(c: Context): Double {
         val p = sp(c)
         return p.getFloat("earn_BOLT", 0f).toDouble() + p.getFloat("earn_UKLON", 0f).toDouble()

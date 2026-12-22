@@ -16,7 +16,7 @@ object Stats {
         val ratios = ArrayList<Double>()
         for (r in rides) {
             val a = r.actMove
-            if (r.stops > 0) continue
+            if (!r.counted || r.stops > 0) continue
             if (a == null || r.predMoveRaw <= 1.0 || a < 2.0 || a > 150.0) continue
             val k = a / r.predMoveRaw
             // Явно сломанные записи (склеенные заказы, неузнанный экран) не берём.
@@ -33,7 +33,7 @@ object Stats {
         val w = ArrayList<Double>()
         for (r in rides) {
             val a = r.actWait
-            if (r.stops > 0) continue
+            if (!r.counted || r.stops > 0) continue
             if (a != null && a >= 0.0 && a <= 20.0) w.add(a)
         }
         if (w.size < 5) return null
@@ -41,9 +41,14 @@ object Stats {
     }
 
     fun summary(rides: List<Ride>): String {
-        val done = rides.filter { it.actTotal != null }
+        val done = rides.filter { it.actTotal != null && it.counted }
         val sb = StringBuilder()
-        sb.append("Записано заказов: ").append(rides.size).append(", с фактом: ").append(done.size).append("\n")
+        sb.append("Записано заказов: ").append(rides.size).append(", с фактом: ").append(done.size)
+        val cancelled = rides.count { it.status == RideTracker.CANCEL }
+        if (cancelled > 0) sb.append(", отменено: ").append(cancelled)
+        val restored = rides.count { it.status == RideTracker.RESTORED }
+        if (restored > 0) sb.append(", восстановлено по балансу: ").append(restored)
+        sb.append("\n")
         if (done.isEmpty()) {
             sb.append("Пока нет завершённых поездок. Они записываются, когда вы принимаете заказ, оценённый приложением, и довозите пассажира.\n")
             return sb.toString()

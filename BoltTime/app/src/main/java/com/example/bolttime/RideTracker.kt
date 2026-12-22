@@ -39,6 +39,8 @@ class RideTracker(private val src: Src, private val sink: Sink) {
         var wazePick: Double? = null
         var wazeTrip: Double? = null
         var paid: Double? = null
+        /** Последний распознанный этап (для Bolt со свёрнутой шторкой, где кнопок не видно). */
+        var lastPhase: Phase = Phase.TO_PICKUP
     }
 
     private class Done(var ride: Ride, val end: Long, val timedOut: Boolean)
@@ -68,9 +70,12 @@ class RideTracker(private val src: Src, private val sink: Sink) {
         return if (age <= 10 * MIN || (prevT0 > 0 && s.last > prevT0 && age <= 40 * MIN)) s else null
     }
 
-    private fun start(s: Seen, now: Long): Active {
+    private fun start(s: Seen, now: Long, p: Phase = Phase.TO_PICKUP): Active {
         s.used = true
-        val t0 = if (s.startedAt > 0 && now - s.startedAt < 60 * MIN) s.startedAt else now
+        // Если экран подачи не распознали и сразу видим ожидание или поездку, подача началась при принятии,
+        // то есть когда заказ последний раз был на экране.
+        val accept = if (p == Phase.TO_PICKUP || p == Phase.NONE) now else Math.min(now, s.last)
+        val t0 = if (s.startedAt > 0 && now - s.startedAt < 60 * MIN) s.startedAt else accept
         s.startedAt = t0
         val a = Active(s.offer, s.result, t0)
         active = a
@@ -86,7 +91,7 @@ class RideTracker(private val src: Src, private val sink: Sink) {
             return
         }
         if (a == null) {
-            mark(start(fresh(now) ?: return, now), p, now)
+            mark(start(fresh(now) ?: return, now, p), p, now)
             return
         }
         val gap = a.noneSince > 0 && (a.idleSeen || now - a.noneSince >= 5 * SEC)
@@ -134,6 +139,7 @@ class RideTracker(private val src: Src, private val sink: Sink) {
     }
 
     private fun mark(a: Active, p: Phase, now: Long) {
+        a.lastPhase = p
         if (p == Phase.WAIT && a.tWait == 0L && a.tTrip == 0L) a.tWait = now
         if (p == Phase.TRIP && a.tTrip == 0L) a.tTrip = now
     }
@@ -178,6 +184,7 @@ class RideTracker(private val src: Src, private val sink: Sink) {
         val total = (end - t0) / 60000.0
         val hasWait = a != null && a.tTrip > 0L && a.tWait in 1..a.tTrip
         val good = status != CANCEL
+        val ok = hasWait && status == OK
         val net = earned ?: r.net
         return Ride(
             id = 0L, ts = t0, src = src.name, from = o.from, to = o.to, net = net,
@@ -189,6 +196,10 @@ class RideTracker(private val src: Src, private val sink: Sink) {
             rush = r.rush, leftWarn = r.leftBankWarn,
             wazePick = a?.wazePick, wazeTrip = a?.wazeTrip, paid = a?.paid,
             fromD = o.fromDistrict, toD = o.toDistrict, earned = earned, status = status,
+            predPick = r.pickupMin.toDouble(), predTrip = r.tripMin.toDouble(),
+            actPick = if (ok) (a!!.tWait - t0) / 60000.0 else null,
+            actTrip = if (a != null && a.tTrip > 0L && status == OK) (end - a.tTrip) / 60000.0 else null,
+            stops = o.stops,
         )
     }
 
