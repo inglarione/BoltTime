@@ -92,7 +92,7 @@ object Cfg {
                 if (first != null && first < start) start = first
             } catch (e: Exception) {}
             p.edit().putString("shift_day", day).putLong("shift_start", start)
-                .remove("earn_BOLT").remove("earn_UKLON").apply()
+                .remove("earn_BOLT").remove("earn_UKLON").putInt("shift_rides", 0).putFloat("shift_km", 0f).apply()
             return start
         }
         return p.getLong("shift_start", now)
@@ -115,6 +115,17 @@ object Cfg {
         p.edit().putBoolean("once_$key", true).apply()
         return true
     }
+
+    /** Счётчик заказов и км за смену (обнуляется вместе со сменой). */
+    fun addShiftRide(c: Context, km: Double) {
+        shiftStart(c, System.currentTimeMillis())
+        val p = sp(c)
+        p.edit().putInt("shift_rides", p.getInt("shift_rides", 0) + 1)
+            .putFloat("shift_km", (p.getFloat("shift_km", 0f) + km).toFloat()).apply()
+    }
+
+    fun shiftRides(c: Context): Int = sp(c).getInt("shift_rides", 0)
+    fun shiftKm(c: Context): Double = sp(c).getFloat("shift_km", 0f).toDouble()
 
     fun earnedToday(c: Context): Double {
         val p = sp(c)

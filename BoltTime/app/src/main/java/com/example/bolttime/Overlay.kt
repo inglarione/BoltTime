@@ -5,6 +5,9 @@ import android.content.Context
 import android.graphics.Color
 import android.graphics.PixelFormat
 import android.graphics.Typeface
+import android.text.SpannableStringBuilder
+import android.text.Spanned
+import android.text.style.StyleSpan
 import android.graphics.drawable.GradientDrawable
 import android.view.Gravity
 import android.view.MotionEvent
@@ -180,7 +183,16 @@ class Hud(private val svc: AccessibilityService, private val onTap: (Src) -> Uni
         val tc = textColor(level)
         p.title.text = head
         p.title.setTextColor(tc)
-        p.body.text = lines.joinToString("\n")
+        // «Подпись: значение» — подпись жирным, чтобы глаз сразу находил нужную строку.
+        val sb = SpannableStringBuilder()
+        for ((i, line) in lines.withIndex()) {
+            if (i > 0) sb.append("\n")
+            val start = sb.length
+            sb.append(line)
+            val colon = line.indexOf(": ")
+            if (colon in 1..24) sb.setSpan(StyleSpan(Typeface.BOLD), start, start + colon + 1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        }
+        p.body.text = sb
         p.body.setTextColor(tc)
         p.body.visibility = if (lines.isEmpty()) View.GONE else View.VISIBLE
         p.box.background = GradientDrawable().apply {

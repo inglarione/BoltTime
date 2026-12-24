@@ -72,6 +72,9 @@ class OrderAccessibilityService : AccessibilityService() {
     private var lastSyncTry = 0L
     private val sink = object : RideTracker.Sink {
         override fun insert(r: Ride): Long {
+            if (r.status != RideTracker.CANCEL) {
+                try { Cfg.addShiftRide(this@OrderAccessibilityService, r.km ?: 0.0) } catch (e: Exception) {}
+            }
             var id = 0L
             try {
                 id = HistoryDb.get(this@OrderAccessibilityService).insert(r)
@@ -578,7 +581,8 @@ class OrderAccessibilityService : AccessibilityService() {
         if (offer == null) {
             shownKeys.remove(src)
             hiddenKeys.remove(src)
-            hud.hidePanel(src)
+            val a = tracker(src).active
+            if (a != null) renderRidePanel(cfg, src, a, win) else hud.hidePanel(src)
             return
         }
         val scale = cfg.uiScale.toFloat()
@@ -672,12 +676,57 @@ class OrderAccessibilityService : AccessibilityService() {
             val star = if (ph != null && ph == best && results.size > 1) "★ " else ""
             val top = pr.first.rowCy - (14f * scale * dens).toInt()
             val stopMark = if (pr.first.offer.stops > 0) "⚠" + (pr.first.offer.stops + 2) + "т · " else ""
-            chips.add(ChipSpec(star + stopMark + Format.chip(r), r.level, pr.first.perKmLeft - (8f * dens).toInt(), top))
+            val leftMark = if (r.leftBankWarn) "ЛБ · " else ""
+            chips.add(ChipSpec(star + stopMark + leftMark + Format.chip(r), r.level, pr.first.perKmLeft - (8f * dens).toInt(), top))
         }
         hud.showChips(chips, scale)
     }
 
+    /** 2052.4 -> «2 052» */
+    private fun money(v: Double): String = String.format(Locale.US, "%,d", Math.round(v)).replace(',', '\u00A0')
+
+    /** Свёрнута ли плашка идущего заказа (нажатие сворачивает/разворачивает). */
+    private val rideCollapsed = HashMap<Src, Boolean>()
+
+    /** Плашка, пока заказ выполняется: прогноз, сколько прошло, Waze и итог смены. */
+    private fun renderRidePanel(cfg: Config, src: Src, a: RideTracker.Active, win: IntArray) {
+        val r = a.result
+        val now = System.currentTimeMillis()
+        val head = "▶ " + Math.round(r.perHour ?: 0.0) + " ₴/час · " + r.totalMin + " мин"
+        if (rideCollapsed[src] == true) {
+            hud.showPanel(src, r.level, head, emptyList(), cfg.uiScale.toFloat(), win)
+            return
+        }
+        val lines = ArrayList<String>()
+        val el = (now - a.t0) / 60000
+        val stage = when {
+            a.tTrip > 0L -> "поездка"
+            a.tWait > 0L -> "ожидание"
+            else -> "подача"
+        }
+        lines.add("⏱ Идёт: " + el + " из ~" + r.totalMin + " мин · " + stage)
+        val we = lastWazeEta
+        if (we != null && now - lastWazeAt < 90_000L) lines.add("🧭 Waze: ещё " + Math.round(we.min) + " мин")
+        r.net?.let { lines.add("💰 Чистыми: ~" + money(it) + " ₴") }
+        val start = Cfg.shiftStart(this, now)
+        val earned = Cfg.earnedToday(this)
+        val min = (now - start) / 60000.0
+        if (min >= 20 && earned > 0) {
+            lines.add("📊 Смена: " + (min / 60).toInt() + " ч " + (min % 60).toInt() + " мин · " + money(earned) +
+                " ₴ · " + money(earned / (min / 60.0)) + " ₴/ч")
+        }
+        val rides = Cfg.shiftRides(this)
+        val km = Cfg.shiftKm(this) + (a.offer.pickupKm ?: 0.0) + (a.offer.tripKm ?: 0.0)
+        lines.add("🚕 Заказов: " + (rides + 1) + " · ~" + Math.round(km) + " км по заказам")
+        hud.showPanel(src, r.level, head, lines, cfg.uiScale.toFloat(), win)
+    }
+
     private fun onPanelTap(src: Src) {
+        if (shownKeys[src] == null && tracker(src).active != null) {
+            rideCollapsed[src] = !(rideCollapsed[src] ?: false)
+            scheduleScan(0L)
+            return
+        }
         val k = shownKeys[src]
         if (k != null) hiddenKeys[src] = k
         hud.hidePanel(src)

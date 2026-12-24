@@ -114,6 +114,8 @@ data class Ride(
     val earned: Double? = null,
     /** ok, cancel (отменён), restored (восстановлен по балансу), merged (старая склейка). null = старая запись. */
     val status: String? = null,
+    /** Км заказа (подача + поездка), только для счётчика смены, в базу не пишется. */
+    val km: Double? = null,
 ) {
     val counted: Boolean get() = status == null || status == RideTracker.OK
 }

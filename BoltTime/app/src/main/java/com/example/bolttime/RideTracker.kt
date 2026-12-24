@@ -200,6 +200,7 @@ class RideTracker(private val src: Src, private val sink: Sink) {
             actPick = if (ok) (a!!.tWait - t0) / 60000.0 else null,
             actTrip = if (a != null && a.tTrip > 0L && status == OK) (end - a.tTrip) / 60000.0 else null,
             stops = o.stops,
+            km = (o.pickupKm ?: 0.0) + (o.tripKm ?: 0.0),
         )
     }
 
