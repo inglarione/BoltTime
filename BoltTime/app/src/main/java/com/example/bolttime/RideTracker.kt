@@ -41,6 +41,8 @@ class RideTracker(private val src: Src, private val sink: Sink) {
         var paid: Double? = null
         /** Последний распознанный этап (для Bolt со свёрнутой шторкой, где кнопок не видно). */
         var lastPhase: Phase = Phase.TO_PICKUP
+        /** Текущая цена из экрана заказа (растёт из-за платного ожидания). */
+        var livePrice: Double? = null
     }
 
     private class Done(var ride: Ride, val end: Long, val timedOut: Boolean)

@@ -377,6 +377,9 @@ class OrderAccessibilityService : AccessibilityService() {
             sb.append("Uklon: ").append(uklon.nodes.size).append(" текстов, ")
                 .append(if (detail != null) "заказ найден" else "карточек: " + cards.size).append(", этап ").append(phase).append("\n")
             tracker(Src.UKLON).onPhase(phase, now)
+            if (phase != Phase.NONE) {
+                Parse.findPrice(Parse.mergeUnits(uklon.nodes))?.let { ph -> tracker(Src.UKLON).active?.livePrice = ph.value }
+            }
             PaidParser.uklon(uklon.nodes)?.let { p -> tracker(Src.UKLON).active?.paid = p }
             EarningsParser.uklon(uklon.nodes, uklon.win)?.let {
                 if (phase == Phase.NONE && detail == null) tracker(Src.UKLON).onIdle(now)
@@ -692,33 +695,75 @@ class OrderAccessibilityService : AccessibilityService() {
     private fun renderRidePanel(cfg: Config, src: Src, a: RideTracker.Active, win: IntArray) {
         val r = a.result
         val now = System.currentTimeMillis()
-        val head = "▶ " + Math.round(r.perHour ?: 0.0) + " ₴/час · " + r.totalMin + " мин"
+        val min = 60_000.0
+        // Пересчёт в реальном времени: прошедшие этапы берём по факту, оставшиеся — по прогнозу или по Waze.
+        val we = lastWazeEta
+        val wazeLeft = if (we != null && now - lastWazeAt < 90_000L) we.min else null
+        val wait = r.waitMin.toDouble()
+        val trip = r.tripMin.toDouble()
+        val extra = r.overheadMin.toDouble()
+        val stage: String
+        val live: Double = when {
+            a.tTrip > 0L -> {
+                stage = "поездка"
+                val done = (now - a.t0) / min
+                val tripDone = (now - a.tTrip) / min
+                val left = wazeLeft ?: Math.max(1.0, trip - tripDone)
+                done + left + extra
+            }
+            a.tWait > 0L -> {
+                stage = "ожидание"
+                val pick = (a.tWait - a.t0) / min
+                val waited = (now - a.tWait) / min
+                pick + Math.max(waited, wait) + trip + extra
+            }
+            else -> {
+                stage = "подача"
+                val done = (now - a.t0) / min
+                val left = wazeLeft ?: Math.max(1.0, r.pickupMin - done)
+                done + left + wait + trip + extra
+            }
+        }
+        // Платное ожидание: Uklon поднимает цену заказа прямо на экране (350 -> 358), пересчитываем чистый доход.
+        val base = a.offer.price
+        val lp = a.livePrice
+        val k = if (base != null && base > 0 && lp != null && lp >= base && lp < base * 1.5) lp / base else 1.0
+        val net = (r.net ?: 0.0) * k
+        val liveTotal = Math.max(1.0, live)
+        val livePh = net / liveTotal * 60.0
+        val level = when {
+            livePh >= cfg.greenFrom -> Level.GREEN
+            livePh >= cfg.redBelow -> Level.YELLOW
+            Calc.isWeekend(java.time.LocalDateTime.now()) -> Level.GREY
+            else -> Level.RED
+        }
+        val head = "▶ " + money(livePh) + " ₴/час · " + Math.round(liveTotal) + " мин"
         if (rideCollapsed[src] == true) {
-            hud.showPanel(src, r.level, head, emptyList(), cfg.uiScale.toFloat(), win)
+            hud.showPanel(src, level, head, emptyList(), cfg.uiScale.toFloat(), win)
             return
         }
         val lines = ArrayList<String>()
         val el = (now - a.t0) / 60000
-        val stage = when {
-            a.tTrip > 0L -> "поездка"
-            a.tWait > 0L -> "ожидание"
-            else -> "подача"
+        lines.add("⏱ Идёт: " + el + " из ~" + Math.round(liveTotal) + " мин · " + stage)
+        if (wazeLeft != null) lines.add("🧭 Waze: ещё " + Math.round(wazeLeft) + " мин")
+        val diff = Math.round(livePh - (r.perHour ?: livePh))
+        val arrow = if (diff > 0) " ↑" else if (diff < 0) " ↓" else ""
+        lines.add("📈 При принятии: " + money(r.perHour ?: 0.0) + " ₴/ч · " + r.totalMin + " мин" + arrow)
+        if (r.net != null) {
+            val plus = net - r.net
+            lines.add("💰 Чистыми: ~" + money(net) + " ₴" + (if (plus >= 1.0) " (+" + money(plus) + " ₴ простой)" else ""))
         }
-        lines.add("⏱ Идёт: " + el + " из ~" + r.totalMin + " мин · " + stage)
-        val we = lastWazeEta
-        if (we != null && now - lastWazeAt < 90_000L) lines.add("🧭 Waze: ещё " + Math.round(we.min) + " мин")
-        r.net?.let { lines.add("💰 Чистыми: ~" + money(it) + " ₴") }
         val start = Cfg.shiftStart(this, now)
         val earned = Cfg.earnedToday(this)
-        val min = (now - start) / 60000.0
-        if (min >= 20 && earned > 0) {
-            lines.add("📊 Смена: " + (min / 60).toInt() + " ч " + (min % 60).toInt() + " мин · " + money(earned) +
-                " ₴ · " + money(earned / (min / 60.0)) + " ₴/ч")
+        val sm = (now - start) / 60000.0
+        if (sm >= 20 && earned > 0) {
+            lines.add("📊 Смена: " + (sm / 60).toInt() + " ч " + (sm % 60).toInt() + " мин · " + money(earned) +
+                " ₴ · " + money(earned / (sm / 60.0)) + " ₴/ч")
         }
         val rides = Cfg.shiftRides(this)
         val km = Cfg.shiftKm(this) + (a.offer.pickupKm ?: 0.0) + (a.offer.tripKm ?: 0.0)
         lines.add("🚕 Заказов: " + (rides + 1) + " · ~" + Math.round(km) + " км по заказам")
-        hud.showPanel(src, r.level, head, lines, cfg.uiScale.toFloat(), win)
+        hud.showPanel(src, level, head, lines, cfg.uiScale.toFloat(), win)
     }
 
     private fun onPanelTap(src: Src) {
